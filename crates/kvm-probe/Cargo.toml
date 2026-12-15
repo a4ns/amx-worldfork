@@ -1,0 +1,10 @@
+[package]
+name = "kvm-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Live /dev/kvm capability, IPA=36 VM creation, KVM_MEM_READONLY, and Aurora AMX probe for Apple Silicon M2"
+
+[dependencies]
+kvm-m2 = { path = "../kvm-m2" }
+cow-fork = { path = "../cow-fork" }
