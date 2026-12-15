@@ -710,11 +710,12 @@ mod tests {
 
     fn fill_deterministic_page(buf: &mut [u8; PAGE_SIZE], seed: u64) {
         let mut x = seed ^ 0xA5A5_5A5A_1234_5678;
-        for chunk in buf.chunks_exact_mut(8) {
+        let (chunks, _) = buf.as_chunks_mut::<8>();
+        for chunk in chunks {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
-            chunk.copy_from_slice(&x.to_le_bytes());
+            *chunk = x.to_le_bytes();
         }
     }
 

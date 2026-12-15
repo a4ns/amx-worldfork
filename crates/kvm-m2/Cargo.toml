@@ -1,8 +1,8 @@
 [package]
 name = "kvm-m2"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "Zero-dependency no_std ARM64 Linux 7.3 KVM ABI definitions for Apple M2 (J415)"
-license = "MIT OR Apache-2.0"
 
 [dependencies]

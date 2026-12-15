@@ -55,10 +55,9 @@ impl DirtyBitmap {
     #[must_use]
     pub fn from_le_bytes(bytes: &[u8; BITMAP_BYTES]) -> Self {
         let mut words = [0u64; BITMAP_WORDS];
-        for (word, chunk) in words.iter_mut().zip(bytes.chunks_exact(8)) {
-            let mut buf = [0u8; 8];
-            buf.copy_from_slice(chunk);
-            *word = u64::from_le_bytes(buf);
+        let (chunks, _) = bytes.as_chunks::<8>();
+        for (word, chunk) in words.iter_mut().zip(chunks) {
+            *word = u64::from_le_bytes(*chunk);
         }
         Self { words }
     }
@@ -67,8 +66,9 @@ impl DirtyBitmap {
     #[must_use]
     pub fn to_le_bytes(&self) -> [u8; BITMAP_BYTES] {
         let mut out = [0u8; BITMAP_BYTES];
-        for (&word, chunk) in self.words.iter().zip(out.chunks_exact_mut(8)) {
-            chunk.copy_from_slice(&word.to_le_bytes());
+        let (chunks, _) = out.as_chunks_mut::<8>();
+        for (&word, chunk) in self.words.iter().zip(chunks) {
+            *chunk = word.to_le_bytes();
         }
         out
     }

@@ -32,6 +32,22 @@
 //!      live `KVM_RUN`, live `KVM_GET_DIRTY_LOG` directly into
 //!      `cow_fork::DirtyBitmap`, in-place `SnapshotTree::rewind_in_place` in
 //!      `<100 us`, and `KVM_CLEAR_DIRTY_LOG` re-arming.
+//! 3. **4-way parallel `q-cell` CoW fork pool ([`pool`]):**
+//!    - Pre-warms 4 isolated 36-bit IPA KVM VMs sharing zero-copy `KVM_MEM_READONLY`
+//!      weights/code slabs (`0 B` duplicated RAM) with `<4 ms` dirty-bitmap selective
+//!      rewind and persistent per-cell worker threads.
+
+pub mod pool;
+
+pub use pool::{
+    BranchPatch, CellExit, CellRewindReport, CellRunReport, CellSlotAudit, CowForkPool,
+    CowForkPoolConfig, DEFAULT_MAX_RUN_ITERS, Fork4BatchReport, ForkAndRun4Report, HIVE_CODE_IPA,
+    HIVE_DEFAULT_STACK_TOP_IPA, HIVE_EL1_PAYLOAD, HIVE_EL1_PAYLOAD_BYTES, HIVE_RO_FAULT_IPA,
+    HIVE_RO_FAULT_OFFSET, HIVE_RO_VIOLATION_PAYLOAD, HIVE_RO_VIOLATION_PAYLOAD_BYTES,
+    HIVE_WEIGHTS_DATA_IPA, KvmCell, POOL_WAYS, PoolAffinity, PoolError, PoolMemoryAudit,
+    Run4BatchReport, VcpuSnapshot, build_hive_readonly_slab, expected_hive_tag,
+    hive_payload_le_bytes, hive_ro_violation_le_bytes,
+};
 
 use core::ffi::{c_int, c_ulong, c_void};
 use core::fmt;

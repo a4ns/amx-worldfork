@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "cow-fork"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "el1-guest"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cow-fork",
  "kvm-m2",
@@ -16,11 +16,26 @@ dependencies = [
 
 [[package]]
 name = "kvm-m2"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "kvm-probe"
-version = "0.1.0"
+version = "0.2.0"
+dependencies = [
+ "cow-fork",
+ "kvm-m2",
+]
+
+[[package]]
+name = "worldfork-sep"
+version = "0.2.0"
+dependencies = [
+ "cow-fork",
+]
+
+[[package]]
+name = "worldfork-ttd"
+version = "0.2.0"
 dependencies = [
  "cow-fork",
  "kvm-m2",

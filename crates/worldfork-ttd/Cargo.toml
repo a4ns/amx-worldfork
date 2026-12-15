@@ -1,0 +1,10 @@
+[package]
+name = "worldfork-ttd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cooperative EL1 GDB Remote Serial Protocol (RSP) time-travel debugger with hardware watchpoint rewind over 16 KiB CoW page checkpoints for Apple Silicon M2"
+
+[dependencies]
+kvm-m2 = { path = "../kvm-m2" }
+cow-fork = { path = "../cow-fork" }

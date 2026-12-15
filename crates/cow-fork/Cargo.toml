@@ -1,7 +1,8 @@
 [package]
 name = "cow-fork"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "Zero-userfaultfd 16 KiB Stage-2 CoW snapshot, 4-way fork tree, and 1 KiB dirty-bitmap engine for AMX-WorldFork on Apple Silicon M2"
 
 [dependencies]

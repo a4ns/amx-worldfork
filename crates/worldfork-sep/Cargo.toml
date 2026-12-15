@@ -1,0 +1,9 @@
+[package]
+name = "worldfork-sep"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic 16 KiB page-granularity BLAKE3 Merkle MAC over KVM guest dirty snapshots and sep-trustd AF_UNIX Touch-ID attestation bridge for AMX-WorldFork"
+
+[dependencies]
+cow-fork = { path = "../cow-fork" }
