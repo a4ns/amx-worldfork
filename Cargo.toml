@@ -4,6 +4,7 @@ members = [
     "crates/kvm-m2",
     "crates/cow-fork",
     "crates/kvm-probe",
+    "crates/el1-guest",
 ]
 
 [workspace.package]

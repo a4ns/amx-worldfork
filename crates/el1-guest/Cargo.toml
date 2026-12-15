@@ -1,0 +1,10 @@
+[package]
+name = "el1-guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Minimal bare-metal AArch64 EL1 micro-payload and live Apple M2 /dev/kvm vCPU runner with sub-100 us CoW rewind"
+
+[dependencies]
+kvm-m2 = { path = "../kvm-m2" }
+cow-fork = { path = "../cow-fork" }

@@ -7,6 +7,14 @@ name = "cow-fork"
 version = "0.1.0"
 
 [[package]]
+name = "el1-guest"
+version = "0.1.0"
+dependencies = [
+ "cow-fork",
+ "kvm-m2",
+]
+
+[[package]]
 name = "kvm-m2"
 version = "0.1.0"
 
