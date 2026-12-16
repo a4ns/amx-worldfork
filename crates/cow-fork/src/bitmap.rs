@@ -615,4 +615,48 @@ mod tests {
         m.mask_to_pages(0);
         assert!(m.is_empty());
     }
+
+    #[test]
+    fn overflow_clamping_alternating_runs_and_mask_edge_cases() {
+        // Overflowing mark_range and mark_byte_range must clamp safely at MAX_COW_PAGES without panic.
+        let mut bm = DirtyBitmap::new();
+        bm.mark_range(MAX_COW_PAGES - 3, usize::MAX);
+        assert_eq!(
+            bm.iter_dirty().collect::<Vec<_>>(),
+            [MAX_COW_PAGES - 3, MAX_COW_PAGES - 2, MAX_COW_PAGES - 1]
+        );
+        bm.mark_range(MAX_COW_PAGES, 10);
+        assert_eq!(bm.count_dirty(), 3);
+
+        bm.clear_all();
+        bm.mark_byte_range(crate::MAX_COW_RAM_BYTES - 10, usize::MAX);
+        assert_eq!(bm.iter_dirty().collect::<Vec<_>>(), [MAX_COW_PAGES - 1]);
+        bm.mark_byte_range(crate::MAX_COW_RAM_BYTES, 128);
+        assert_eq!(bm.count_dirty(), 1);
+
+        // Alternating every-other page produces exactly MAX_COW_PAGES / 2 single-page runs.
+        let mut alt = DirtyBitmap::new();
+        for p in (0..MAX_COW_PAGES).step_by(2) {
+            alt.set(p);
+        }
+        assert_eq!(alt.count_dirty(), MAX_COW_PAGES / 2);
+        let mut run_iter = alt.iter_runs();
+        let runs: Vec<DirtyRun> = run_iter.by_ref().collect();
+        assert_eq!(runs.len(), MAX_COW_PAGES / 2);
+        assert!(runs.iter().all(|r| r.page_count == 1));
+        assert_eq!(runs.first().expect("first").start_page, 0);
+        assert_eq!(runs.last().expect("last").start_page, MAX_COW_PAGES - 2);
+        // FusedIterator must keep returning None.
+        assert_eq!(run_iter.next(), None);
+        assert_eq!(run_iter.next(), None);
+
+        // mask_to_pages edge values: >= MAX_COW_PAGES is a no-op; 1 keeps only bit 0.
+        let mut m = DirtyBitmap::full();
+        m.mask_to_pages(MAX_COW_PAGES);
+        assert_eq!(m.count_dirty(), MAX_COW_PAGES);
+        m.mask_to_pages(usize::MAX);
+        assert_eq!(m.count_dirty(), MAX_COW_PAGES);
+        m.mask_to_pages(1);
+        assert_eq!(m.iter_dirty().collect::<Vec<_>>(), [0]);
+    }
 }

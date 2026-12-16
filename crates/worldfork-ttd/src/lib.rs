@@ -701,4 +701,53 @@ mod tests {
             "Page 0 code page must stay clean after Z0 patch/restore"
         );
     }
+
+    #[test]
+    fn reverse_continue_without_traps_and_full_step_by_step_reverse_walk() {
+        let program = multi_phase_ttd_program();
+        let target = SimEl1Target::from_program(16, &program).expect("sim target");
+        let mut engine = TtdEngine::new(
+            target,
+            TtdConfig {
+                checkpoint_interval_steps: 0,
+                ..TtdConfig::default()
+            },
+        )
+        .expect("engine");
+
+        // Record exact forward PC history at every single instruction tick until `brk #0`.
+        let mut forward_pcs = vec![engine.target_mut().read_regs().expect("r0").pc];
+        loop {
+            let stop = engine.step_forward().expect("step");
+            if stop == StopReply::SwBreak {
+                break;
+            }
+            forward_pcs.push(engine.target_mut().read_regs().expect("r").pc);
+        }
+        let end_tick = engine.current_tick();
+        assert!(end_tick >= 15);
+        assert_eq!(forward_pcs.len() as u64, end_tick + 1);
+
+        // Walk backward one instruction at a time via `bs` across ALL checkpoint boundaries
+        // and verify exact PC identity at every single tick from end_tick down to 0!
+        for expected_tick in (0..end_tick).rev() {
+            assert_eq!(engine.reverse_step().expect("bs"), StopReply::Trap);
+            assert_eq!(engine.current_tick(), expected_tick);
+            assert_eq!(
+                engine.target_mut().read_regs().expect("regs").pc,
+                forward_pcs[expected_tick as usize]
+            );
+        }
+        assert_eq!(engine.reverse_step().expect("bs at 0"), StopReply::ReplayLogBegin);
+
+        // Run forward again to BRK #0, then reverse_continue with ZERO breakpoints/watchpoints:
+        // must jump straight back to tick 0 (`ReplayLogBegin`) with 0 replayed steps.
+        assert_eq!(engine.continue_forward().expect("fwd"), StopReply::SwBreak);
+        assert_eq!(engine.current_tick(), end_tick);
+        assert_eq!(engine.reverse_continue().expect("bc no traps"), StopReply::ReplayLogBegin);
+        assert_eq!(engine.current_tick(), 0);
+        let m = engine.last_rewind_metrics().expect("metrics");
+        assert_eq!(m.replayed_steps, 0);
+        assert!(m.within_25ms_budget);
+    }
 }

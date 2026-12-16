@@ -505,4 +505,111 @@ mod tests {
             CheckpointError::AmxNotQuiescent { amx_state_t: 1 }
         );
     }
+
+    #[test]
+    fn monotonic_ticks_truncate_branching_and_watchpoint_page_boundary_masks() {
+        const PAGES: usize = 16;
+        let mut arena = GuestMemoryArena::new(PAGES * PAGE_SIZE).expect("arena");
+        let regs0 = Arm64Regs::new_el1h(IPA_COW_RAM_BASE, IPA_COW_RAM_BASE + 2 * PAGE_SIZE as u64);
+        let mut tl = CheckpointTimeline::new(&mut arena, regs0).expect("tl");
+
+        // Capture cp1 at tick 10 (Page 1) and cp2 at tick 20 (Page 2).
+        arena
+            .cow_ram_mut()
+            .write_bytes(PAGE_SIZE, &0xAAAAu64.to_le_bytes())
+            .expect("p1");
+        let mut r1 = regs0;
+        r1.pc += 16;
+        let cp1 = tl
+            .capture(&mut arena, 10, r1, CheckpointReason::CooperativeYield)
+            .expect("cp1");
+        // Idempotent capture at same tick returns existing checkpoint ID.
+        assert_eq!(
+            tl.capture(&mut arena, 10, r1, CheckpointReason::Manual)
+                .expect("idempotent"),
+            cp1
+        );
+        // Non-monotonic tick rejected cleanly.
+        assert_eq!(
+            tl.capture(&mut arena, 5, r1, CheckpointReason::Manual)
+                .unwrap_err(),
+            CheckpointError::NonMonotonicTick {
+                last_tick: 10,
+                requested_tick: 5,
+            }
+        );
+
+        arena
+            .cow_ram_mut()
+            .write_bytes(2 * PAGE_SIZE, &0xBBBBu64.to_le_bytes())
+            .expect("p2");
+        let mut r2 = r1;
+        r2.pc += 16;
+        let _cp2 = tl
+            .capture(&mut arena, 20, r2, CheckpointReason::PeriodicInterval)
+            .expect("cp2");
+        assert_eq!(tl.len(), 3);
+
+        // Rewind to cp1, truncate timeline after tick 10, branch with new Page 3 state at tick 15.
+        let _ = tl.rewind_to_id(&mut arena, cp1).expect("rewind cp1");
+        tl.truncate_after_tick(10);
+        assert_eq!(tl.len(), 2);
+        arena
+            .cow_ram_mut()
+            .write_bytes(3 * PAGE_SIZE, &0xCCCCu64.to_le_bytes())
+            .expect("p3");
+        let mut r_branch = r1;
+        r_branch.pc += 8;
+        let cp_branch = tl
+            .capture(&mut arena, 15, r_branch, CheckpointReason::TimelineBranch)
+            .expect("cp_branch");
+        assert_eq!(tl.len(), 3);
+        assert_eq!(tl.latest().id, cp_branch);
+
+        // Invalid checkpoint lookups fail cleanly.
+        assert_eq!(
+            tl.rewind_to_index(&mut arena, 99).unwrap_err(),
+            CheckpointError::InvalidCheckpoint(CheckpointId(99))
+        );
+        assert_eq!(
+            tl.rewind_to_id(&mut arena, CheckpointId(999)).unwrap_err(),
+            CheckpointError::InvalidCheckpoint(CheckpointId(999))
+        );
+
+        // Watchpoint spanning Page 1 -> Page 2 boundary sets BOTH bits in the mask.
+        let (cross_mask, bypass) = build_write_watchpoint_page_mask(
+            &[WatchpointSpec {
+                addr: IPA_COW_RAM_BASE + (2 * PAGE_SIZE as u64) - 4,
+                len: 8,
+                kind: WatchKind::Write,
+            }],
+            IPA_COW_RAM_BASE,
+            PAGES * PAGE_SIZE,
+        );
+        assert!(!bypass);
+        assert_eq!(cross_mask.iter_dirty().collect::<Vec<_>>(), [1, 2]);
+
+        // Read watchpoints, zero-length watchpoints, and out-of-range watchpoints must bypass pruning.
+        let (_, bypass_read) = build_write_watchpoint_page_mask(
+            &[WatchpointSpec {
+                addr: IPA_COW_RAM_BASE + PAGE_SIZE as u64,
+                len: 8,
+                kind: WatchKind::Read,
+            }],
+            IPA_COW_RAM_BASE,
+            PAGES * PAGE_SIZE,
+        );
+        assert!(bypass_read);
+
+        let (_, bypass_oob) = build_write_watchpoint_page_mask(
+            &[WatchpointSpec {
+                addr: IPA_COW_RAM_BASE + (PAGES * PAGE_SIZE) as u64,
+                len: 8,
+                kind: WatchKind::Write,
+            }],
+            IPA_COW_RAM_BASE,
+            PAGES * PAGE_SIZE,
+        );
+        assert!(bypass_oob);
+    }
 }

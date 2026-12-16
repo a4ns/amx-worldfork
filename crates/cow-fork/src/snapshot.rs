@@ -1080,4 +1080,103 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn multi_gen_same_page_overwrite_noop_rewind_and_error_guards() {
+        const PAGES: usize = 32;
+        let mut arena = GuestMemoryArena::new(PAGES * PAGE_SIZE).expect("arena");
+        let mut p_base = [0u8; PAGE_SIZE];
+        let mut p_s1 = [0u8; PAGE_SIZE];
+        let mut p_s2 = [0u8; PAGE_SIZE];
+        let mut p_s3 = [0u8; PAGE_SIZE];
+        let mut p_branch = [0u8; PAGE_SIZE];
+        fill_deterministic_page(&mut p_base, 1);
+        fill_deterministic_page(&mut p_s1, 2);
+        fill_deterministic_page(&mut p_s2, 3);
+        fill_deterministic_page(&mut p_s3, 4);
+        fill_deterministic_page(&mut p_branch, 5);
+
+        // S0: page 3 populated with p_base.
+        arena.cow_ram_mut().write_page(3, &p_base).expect("base");
+        let mut tree = SnapshotTree::from_arena(&mut arena).expect("tree");
+        let s0 = tree.root();
+
+        // No-op rewind on clean arena touches 0 pages.
+        let noop = tree
+            .rewind_in_place(&mut arena, s0, s0)
+            .expect("noop rewind");
+        assert_eq!(noop.dirty_pages_restored, 0);
+        assert_eq!(noop.bytes_copied, 0);
+        assert_eq!(noop.zero_scrubbed_pages, 0);
+
+        // S0 -> S1 -> S2 -> S3 all overwriting page 3 (+ disjoint scratch page per gen).
+        arena.cow_ram_mut().write_page(3, &p_s1).expect("s1 p3");
+        arena.cow_ram_mut().write_page(10, &p_s1).expect("s1 p10");
+        let s1 = tree.capture_delta(s0, &mut arena).expect("s1");
+
+        arena.cow_ram_mut().write_page(3, &p_s2).expect("s2 p3");
+        arena.cow_ram_mut().write_page(11, &p_s2).expect("s2 p11");
+        let s2 = tree.capture_delta(s1, &mut arena).expect("s2");
+
+        arena.cow_ram_mut().write_page(3, &p_s3).expect("s3 p3");
+        let s3 = tree.capture_delta(s2, &mut arena).expect("s3");
+
+        // Rewind S3 -> S1 and branch off B1 overwriting page 3 differently.
+        let _ = tree.rewind_in_place(&mut arena, s3, s1).expect("s3->s1");
+        assert_eq!(arena.cow_ram().read_page(3).expect("p3"), &p_s1);
+        assert!(arena.cow_ram().read_page(11).expect("p11 scrubbed").iter().all(|&b| b == 0));
+
+        arena.cow_ram_mut().write_page(3, &p_branch).expect("b1 p3");
+        let b1 = tree.capture_delta(s1, &mut arena).expect("b1");
+        assert_eq!(tree.lca(s3, b1).expect("lca"), s1);
+
+        // Jump B1 -> S3 -> S2 -> S0 -> B1 verifying newest ancestor delta wins every time.
+        let _ = tree.rewind_in_place(&mut arena, b1, s3).expect("b1->s3");
+        assert_eq!(arena.cow_ram().read_page(3).expect("p3=s3"), &p_s3);
+        assert_eq!(arena.cow_ram().read_page(11).expect("p11=s2"), &p_s2);
+
+        let _ = tree.rewind_in_place(&mut arena, s3, s2).expect("s3->s2");
+        assert_eq!(arena.cow_ram().read_page(3).expect("p3=s2"), &p_s2);
+
+        let _ = tree.rewind_in_place(&mut arena, s2, s0).expect("s2->s0");
+        assert_eq!(arena.cow_ram().read_page(3).expect("p3=base"), &p_base);
+        assert!(arena.cow_ram().read_page(10).expect("p10=0").iter().all(|&b| b == 0));
+
+        let _ = tree.rewind_in_place(&mut arena, s0, b1).expect("s0->b1");
+        assert_eq!(arena.cow_ram().read_page(3).expect("p3=branch"), &p_branch);
+        assert_eq!(arena.cow_ram().read_page(10).expect("p10=s1"), &p_s1);
+
+        // Error guards: ArenaSizeMismatch, InvalidSnapshot, InsufficientShells (without mutating parent).
+        let mut wrong_arena = GuestMemoryArena::new(16 * PAGE_SIZE).expect("wrong");
+        assert_eq!(
+            tree.rewind_in_place(&mut wrong_arena, s0, s0).unwrap_err(),
+            SnapshotError::ArenaSizeMismatch {
+                expected: PAGES * PAGE_SIZE,
+                actual: 16 * PAGE_SIZE,
+            }
+        );
+        assert_eq!(
+            tree.rewind_in_place(&mut arena, s0, SnapshotId(999)).unwrap_err(),
+            SnapshotError::InvalidSnapshot(SnapshotId(999))
+        );
+
+        let mut small_pool = WarmShellPool::new(&tree, &arena, 1).expect("1-shell pool");
+        let nodes_before = tree.len();
+        arena.cow_ram_mut().write_page(20, &p_s1).expect("dirty p20");
+        assert_eq!(
+            tree.fork_n(b1, &mut arena, &mut small_pool, 2).unwrap_err(),
+            SnapshotError::InsufficientShells {
+                required: 2,
+                available: 1,
+            }
+        );
+        // Failed fork_n must NOT capture a spurious node or clear parent's dirty bitmap.
+        assert_eq!(tree.len(), nodes_before);
+        assert!(arena.cow_ram().dirty_bitmap().is_set(20));
+
+        // fork_n with ways == 0 succeeds cleanly without consuming shells.
+        let empty_batch = tree.fork_n(b1, &mut arena, &mut small_pool, 0).expect("0-way");
+        assert!(empty_batch.worlds.is_empty());
+        assert_eq!(small_pool.len(), 1);
+    }
 }
