@@ -1,0 +1,13 @@
+[package]
+name = "worldforkd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Live F11 amx-worldfork daemon exposing 4-way KVM CoW fork/rewind IPC, live GDB RSP TCP/UNIX TTD server, and 10^7 KVM-AMX canary-leak torture verifier"
+
+[dependencies]
+kvm-m2 = { path = "../kvm-m2" }
+cow-fork = { path = "../cow-fork" }
+el1-guest = { path = "../el1-guest" }
+worldfork-ttd = { path = "../worldfork-ttd" }
+worldfork-sep = { path = "../worldfork-sep" }

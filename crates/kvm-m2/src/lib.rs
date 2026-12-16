@@ -352,18 +352,85 @@ pub const AMX_CTL_APPLE_SET_FAULT: u64 = 1u64 << 8;
 /// Guest-writable `AMX_CTL_EL1` bitmask.
 pub const AMX_CTL_APPLE_GUEST_BITS: u64 = AMX_CTL_APPLE_EN | AMX_CTL_APPLE_SET_FAULT;
 
+/// Number of 64-byte Apple AMX X vector registers (`X0..=X7`).
+pub const APPLE_AMX_X_REGS: usize = 8;
+/// Number of 64-byte Apple AMX Y vector registers (`Y0..=Y7`).
+pub const APPLE_AMX_Y_REGS: usize = 8;
+/// Number of 64-byte Apple AMX Z matrix accumulator rows (`Z0..=Z63`).
+pub const APPLE_AMX_Z_ROWS: usize = 64;
+/// Total number of 64-byte architectural Apple AMX registers (`8 + 8 + 64 = 80`).
+pub const APPLE_AMX_TOTAL_REGS: usize = APPLE_AMX_X_REGS + APPLE_AMX_Y_REGS + APPLE_AMX_Z_ROWS;
+/// Byte width of one Apple AMX X/Y/Z register (`512` bits = `64 B`).
+pub const APPLE_AMX_REG_BYTES: usize = 64;
 /// Size of the architectural Apple AMX state (`8 X + 8 Y + 64 Z` rows x `64 B` = `5 KiB`).
 /// Not exposed over `KVM_GET_ONE_REG` in stock `linux-aurora 7.3`.
-pub const APPLE_AMX_REGS_SIZE: usize = 80 * 64;
+pub const APPLE_AMX_REGS_SIZE: usize = APPLE_AMX_TOTAL_REGS * APPLE_AMX_REG_BYTES;
+
+/// ARMv8-A `CPACR_EL1` (`S3_0_C1_C0_2`) raw AArch64 sysreg encoding.
+pub const SYS_CPACR_EL1: u32 = aarch64_sys_reg(3, 0, 1, 0, 2);
+/// `CPACR_EL1.FPEN = 0b11` (bits `21:20`): enable EL0/EL1 FP, SIMD, and AMX access.
+pub const CPACR_EL1_FPEN_FULL: u64 = 0x3u64 << 20;
 
 /// Reserved encoding space for Apple AMX instructions (`0x0020_1000`).
 pub const AMX_APPLE_INSN: u32 = 0x0020_1000;
 /// Opcode mask for Apple AMX instructions (`0xffff_fc00`).
 pub const AMX_APPLE_INSN_MASK: u32 = 0xffff_fc00;
+
+/// Apple AMX operation codes inside [`AMX_APPLE_INSN`] (`bits [9:5]`).
+pub const AMX_OP_LDX: u32 = 0;
+pub const AMX_OP_LDY: u32 = 1;
+pub const AMX_OP_STX: u32 = 2;
+pub const AMX_OP_STY: u32 = 3;
+pub const AMX_OP_LDZ: u32 = 4;
+pub const AMX_OP_STZ: u32 = 5;
+pub const AMX_OP_SET_CLR: u32 = 17;
+
+/// Encode a raw Apple AMX instruction (`0x0020_1000 | (op << 5) | operand`).
+#[must_use]
+pub const fn amx_insn(op: u32, operand: u32) -> u32 {
+    AMX_APPLE_INSN | ((op & 0x1f) << 5) | (operand & 0x1f)
+}
+
+/// Encode Apple AMX `LDX X<gpr>` (load 64 B into `X[(gpr >> 56) & 7]` from `gpr[55:0]`).
+#[must_use]
+pub const fn amx_ldx(gpr: u32) -> u32 {
+    amx_insn(AMX_OP_LDX, gpr)
+}
+
+/// Encode Apple AMX `LDY X<gpr>` (load 64 B into `Y[(gpr >> 56) & 7]` from `gpr[55:0]`).
+#[must_use]
+pub const fn amx_ldy(gpr: u32) -> u32 {
+    amx_insn(AMX_OP_LDY, gpr)
+}
+
+/// Encode Apple AMX `STX X<gpr>` (store 64 B from `X[(gpr >> 56) & 7]` to `gpr[55:0]`).
+#[must_use]
+pub const fn amx_stx(gpr: u32) -> u32 {
+    amx_insn(AMX_OP_STX, gpr)
+}
+
+/// Encode Apple AMX `STY X<gpr>` (store 64 B from `Y[(gpr >> 56) & 7]` to `gpr[55:0]`).
+#[must_use]
+pub const fn amx_sty(gpr: u32) -> u32 {
+    amx_insn(AMX_OP_STY, gpr)
+}
+
+/// Encode Apple AMX `LDZ X<gpr>` (load 64 B into `Z[(gpr >> 56) & 63]` from `gpr[55:0]`).
+#[must_use]
+pub const fn amx_ldz(gpr: u32) -> u32 {
+    amx_insn(AMX_OP_LDZ, gpr)
+}
+
+/// Encode Apple AMX `STZ X<gpr>` (store 64 B from `Z[(gpr >> 56) & 63]` to `gpr[55:0]`).
+#[must_use]
+pub const fn amx_stz(gpr: u32) -> u32 {
+    amx_insn(AMX_OP_STZ, gpr)
+}
+
 /// `AMX_SET` instruction word (`0x0020_1220`).
-pub const AMX_SET_INSN: u32 = 0x0020_1220;
+pub const AMX_SET_INSN: u32 = amx_insn(AMX_OP_SET_CLR, 0);
 /// `AMX_CLR` instruction word (`0x0020_1221`).
-pub const AMX_CLR_INSN: u32 = 0x0020_1221;
+pub const AMX_CLR_INSN: u32 = amx_insn(AMX_OP_SET_CLR, 1);
 /// Exception Class for Apple IMPDEF traps (`0x3f`).
 pub const ESR_ELX_EC_APPLE_IMPDEF: u32 = 0x3f;
 /// ISS value for AMX execution while disabled (`3`).
@@ -1381,6 +1448,18 @@ mod tests {
         assert!(is_amx_quiescent(0xffff_ffff_ffff_fffe));
         assert!(!is_amx_quiescent(1));
         assert!(!is_amx_quiescent(AMX_STATE_T_APPLE_ACTIVE));
+
+        // Apple AMX instruction encodings inside 0x0020_1000 space.
+        assert_eq!(AMX_SET_INSN, 0x0020_1220);
+        assert_eq!(AMX_CLR_INSN, 0x0020_1221);
+        assert_eq!(amx_ldx(9), 0x0020_1009);
+        assert_eq!(amx_ldy(9), 0x0020_1029);
+        assert_eq!(amx_stx(9), 0x0020_1049);
+        assert_eq!(amx_sty(9), 0x0020_1069);
+        assert_eq!(amx_ldz(9), 0x0020_1089);
+        assert_eq!(amx_stz(9), 0x0020_10a9);
+        assert_eq!(APPLE_AMX_REGS_SIZE, 5120);
+        assert_eq!(SYS_CPACR_EL1, 0x0018_1040);
     }
 
     #[test]

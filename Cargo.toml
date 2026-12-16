@@ -7,6 +7,7 @@ members = [
     "crates/el1-guest",
     "crates/worldfork-ttd",
     "crates/worldfork-sep",
+    "crates/worldforkd",
 ]
 
 [workspace.package]

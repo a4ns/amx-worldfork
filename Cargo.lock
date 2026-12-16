@@ -40,3 +40,14 @@ dependencies = [
  "cow-fork",
  "kvm-m2",
 ]
+
+[[package]]
+name = "worldforkd"
+version = "0.2.0"
+dependencies = [
+ "cow-fork",
+ "el1-guest",
+ "kvm-m2",
+ "worldfork-sep",
+ "worldfork-ttd",
+]
