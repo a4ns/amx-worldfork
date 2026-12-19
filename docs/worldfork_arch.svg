@@ -1,0 +1,389 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 880" width="1280" height="880" role="img" aria-labelledby="wf-title wf-desc">
+  <title id="wf-title">AMX-WorldFork v0.2 Systems Architecture on Apple Silicon M2</title>
+  <desc id="wf-desc">Dark-card vector architecture diagram showing the 16 KiB Stage-2 CoW 1 KiB L1D dirty bitmap, KVM_MEM_READONLY zero-duplication 4-way KVM weight sharing, ARMv8-A hardware-watchpoint TTD reverse-continue bitmap pruning with AMX quiescence, and pure-Rust BLAKE3 Merkle MAC with SEP DOMAIN_F11_VMSNAP Touch-ID attestation over stock linux-aurora 7.3.</desc>
+
+  <defs>
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#090d14"/>
+      <stop offset="50%" stop-color="#0d131f"/>
+      <stop offset="100%" stop-color="#0a0f18"/>
+    </linearGradient>
+    <linearGradient id="card-grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#141c2b"/>
+      <stop offset="100%" stop-color="#101724"/>
+    </linearGradient>
+    <linearGradient id="hdr-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#111b2c"/>
+      <stop offset="100%" stop-color="#152033"/>
+    </linearGradient>
+    <linearGradient id="kernel-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#111927"/>
+      <stop offset="50%" stop-color="#152134"/>
+      <stop offset="100%" stop-color="#111927"/>
+    </linearGradient>
+
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#fbbf24"/>
+    </marker>
+    <marker id="arrow-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#a78bfa"/>
+    </marker>
+    <marker id="arrow-rose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#fb7185"/>
+    </marker>
+
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .title { font-size: 21px; font-weight: 700; fill: #f8fafc; letter-spacing: 0.2px; }
+      .subtitle { font-size: 12px; fill: #94a3b8; }
+      .card-title { font-size: 15px; font-weight: 700; fill: #f1f5f9; }
+      .card-tag { font-size: 11px; font-weight: 600; }
+      .label { font-size: 11.5px; font-weight: 600; fill: #e2e8f0; }
+      .sub { font-size: 10.5px; fill: #94a3b8; }
+      .code { font-size: 10.5px; fill: #cbd5e1; }
+      .metric { font-size: 11px; font-weight: 700; }
+      .tiny { font-size: 9.5px; fill: #94a3b8; }
+    </style>
+  </defs>
+
+  <!-- Canvas Background -->
+  <rect x="0" y="0" width="1280" height="880" fill="url(#bg-grad)"/>
+
+  <!-- Subtle Structural Grid Dots -->
+  <g fill="#1e293b" opacity="0.45">
+    <circle cx="24" cy="24" r="1.2"/><circle cx="1256" cy="24" r="1.2"/>
+    <circle cx="24" cy="856" r="1.2"/><circle cx="1256" cy="856" r="1.2"/>
+  </g>
+
+  <!-- Header Banner -->
+  <rect x="24" y="18" width="1232" height="72" rx="12" fill="url(#hdr-grad)" stroke="#26354d" stroke-width="1.2"/>
+  <rect x="24" y="18" width="6" height="72" rx="3" fill="#38bdf8"/>
+  <text x="46" y="47" class="sans title">AMX-WorldFork v0.2 — Hardware-Isolated Speculative KVM CoW, HW-Watchpoint TTD &amp; SEP Attestation</text>
+  <text x="46" y="71" class="mono subtitle">Apple Silicon M2 (J415 / T8112) · Stock linux-aurora 7.3 (16 KiB Pages · 36-bit IPA · No userfaultfd) · 0 External Crates · 0 B AGX GPU VRAM</text>
+
+  <!-- Header Right Badges -->
+  <rect x="970" y="34" width="130" height="38" rx="8" fill="#0c2233" stroke="#38bdf8" stroke-width="1"/>
+  <text x="1035" y="51" text-anchor="middle" class="mono metric" fill="#38bdf8">58.6–98.3 us</text>
+  <text x="1035" y="64" text-anchor="middle" class="sans tiny">4-Way 4 MiB Rewind</text>
+
+  <rect x="1110" y="34" width="132" height="38" rx="8" fill="#102920" stroke="#34d399" stroke-width="1"/>
+  <text x="1176" y="51" text-anchor="middle" class="mono metric" fill="#34d399">0 B RO / AGX</text>
+  <text x="1176" y="64" text-anchor="middle" class="sans tiny">Zero Duplication</text>
+
+  <!-- ======================================================================= -->
+  <!-- CARD 1 (TOP-LEFT): 16 KiB Stage-2 CoW & 1 KiB L1D DirtyBitmap           -->
+  <!-- ======================================================================= -->
+  <rect x="24" y="108" width="606" height="316" rx="12" fill="url(#card-grad)" stroke="#23364f" stroke-width="1.3"/>
+  <rect x="24" y="108" width="606" height="36" rx="12" fill="#0f2336"/>
+  <rect x="24" y="132" width="606" height="12" fill="#0f2336"/>
+  <line x1="24" y1="144" x2="630" y2="144" stroke="#1e3a5f" stroke-width="1"/>
+  <circle cx="44" cy="126" r="5" fill="#38bdf8"/>
+  <text x="58" y="131" class="sans card-title">1. Zero-userfaultfd 16 KiB Stage-2 CoW &amp; 1 KiB L1D Bitmap</text>
+  <rect x="536" y="116" width="80" height="20" rx="10" fill="#0c2e48" stroke="#38bdf8" stroke-width="0.9"/>
+  <text x="576" y="130" text-anchor="middle" class="mono card-tag" fill="#7dd3fc">cow-fork</text>
+
+  <!-- 1 KiB DirtyBitmap Box -->
+  <rect x="42" y="158" width="276" height="148" rx="8" fill="#0c131f" stroke="#243b55" stroke-width="1"/>
+  <text x="54" y="177" class="mono label" fill="#7dd3fc">DirtyBitmap (1,024 B · align(64))</text>
+  <text x="54" y="193" class="mono tiny">128 x u64 = 8,192 pages = 128 MiB Slot 0</text>
+
+  <!-- 16-cache-line Bitmap Grid Visual (16 cols x 4 rows) -->
+  <g transform="translate(54, 204)">
+    <!-- Row 0 -->
+    <rect x="0" y="0" width="13" height="13" rx="2" fill="#1e293b"/><rect x="16" y="0" width="13" height="13" rx="2" fill="#38bdf8"/>
+    <rect x="32" y="0" width="13" height="13" rx="2" fill="#38bdf8"/><rect x="48" y="0" width="13" height="13" rx="2" fill="#1e293b"/>
+    <rect x="64" y="0" width="13" height="13" rx="2" fill="#1e293b"/><rect x="80" y="0" width="13" height="13" rx="2" fill="#1e293b"/>
+    <rect x="96" y="0" width="13" height="13" rx="2" fill="#0284c7"/><rect x="112" y="0" width="13" height="13" rx="2" fill="#1e293b"/>
+    <rect x="128" y="0" width="13" height="13" rx="2" fill="#1e293b"/><rect x="144" y="0" width="13" height="13" rx="2" fill="#1e293b"/>
+    <rect x="160" y="0" width="13" height="13" rx="2" fill="#38bdf8"/><rect x="176" y="0" width="13" height="13" rx="2" fill="#38bdf8"/>
+    <rect x="192" y="0" width="13" height="13" rx="2" fill="#38bdf8"/><rect x="208" y="0" width="13" height="13" rx="2" fill="#1e293b"/>
+    <rect x="224" y="0" width="13" height="13" rx="2" fill="#1e293b"/><rect x="240" y="0" width="13" height="13" rx="2" fill="#1e293b"/>
+    <!-- Row 1 -->
+    <rect x="0" y="17" width="13" height="13" rx="2" fill="#1e293b"/><rect x="16" y="17" width="13" height="13" rx="2" fill="#1e293b"/>
+    <rect x="32" y="17" width="13" height="13" rx="2" fill="#1e293b"/><rect x="48" y="17" width="13" height="13" rx="2" fill="#0284c7"/>
+    <rect x="64" y="17" width="13" height="13" rx="2" fill="#0284c7"/><rect x="80" y="17" width="13" height="13" rx="2" fill="#1e293b"/>
+    <rect x="96" y="17" width="13" height="13" rx="2" fill="#1e293b"/><rect x="112" y="17" width="13" height="13" rx="2" fill="#1e293b"/>
+    <rect x="128" y="17" width="13" height="13" rx="2" fill="#38bdf8"/><rect x="144" y="17" width="13" height="13" rx="2" fill="#1e293b"/>
+    <rect x="160" y="17" width="13" height="13" rx="2" fill="#1e293b"/><rect x="176" y="17" width="13" height="13" rx="2" fill="#1e293b"/>
+    <rect x="192" y="17" width="13" height="13" rx="2" fill="#1e293b"/><rect x="208" y="17" width="13" height="13" rx="2" fill="#1e293b"/>
+    <rect x="224" y="17" width="13" height="13" rx="2" fill="#0284c7"/><rect x="240" y="17" width="13" height="13" rx="2" fill="#1e293b"/>
+    <!-- Row 2 -->
+    <rect x="0" y="34" width="13" height="13" rx="2" fill="#1e293b"/><rect x="16" y="34" width="13" height="13" rx="2" fill="#1e293b"/>
+    <rect x="32" y="34" width="13" height="13" rx="2" fill="#1e293b"/><rect x="48" y="34" width="13" height="13" rx="2" fill="#1e293b"/>
+    <rect x="64" y="34" width="13" height="13" rx="2" fill="#1e293b"/><rect x="80" y="34" width="13" height="13" rx="2" fill="#38bdf8"/>
+    <rect x="96" y="34" width="13" height="13" rx="2" fill="#38bdf8"/><rect x="112" y="34" width="13" height="13" rx="2" fill="#1e293b"/>
+    <rect x="128" y="34" width="13" height="13" rx="2" fill="#1e293b"/><rect x="144" y="34" width="13" height="13" rx="2" fill="#1e293b"/>
+    <rect x="160" y="34" width="13" height="13" rx="2" fill="#1e293b"/><rect x="176" y="34" width="13" height="13" rx="2" fill="#1e293b"/>
+    <rect x="192" y="34" width="13" height="13" rx="2" fill="#1e293b"/><rect x="208" y="34" width="13" height="13" rx="2" fill="#1e293b"/>
+    <rect x="224" y="34" width="13" height="13" rx="2" fill="#1e293b"/><rect x="240" y="34" width="13" height="13" rx="2" fill="#1e293b"/>
+  </g>
+  <rect x="54" y="263" width="10" height="10" rx="2" fill="#38bdf8"/>
+  <text x="69" y="272" class="sans tiny">Dirty 16 KiB page</text>
+  <rect x="162" y="263" width="10" height="10" rx="2" fill="#1e293b" stroke="#475569" stroke-width="0.6"/>
+  <text x="177" y="272" class="sans tiny">Clean (0 B touched)</text>
+  <text x="54" y="294" class="mono tiny" fill="#7dd3fc">RBIT+CLZ scan: 115 ns · 0-copy ioctl ptr</text>
+
+  <!-- Arrow from DirtyBitmap to LCA Rewind -->
+  <line x1="318" y1="232" x2="344" y2="232" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arrow-cyan)"/>
+
+  <!-- Minimal-LCA SnapshotTree & 3-Way Restore Dispatch -->
+  <rect x="348" y="158" width="264" height="148" rx="8" fill="#0c131f" stroke="#243b55" stroke-width="1"/>
+  <text x="360" y="177" class="mono label" fill="#7dd3fc">Minimal-LCA SnapshotTree</text>
+  <text x="360" y="193" class="mono tiny">R = D_live | delta(c..anc) | delta(t..anc)</text>
+
+  <rect x="360" y="203" width="240" height="25" rx="5" fill="#132238" stroke="#1e3a5f" stroke-width="0.9"/>
+  <text x="369" y="219" class="mono code">1. Delta hit  -&gt; ancestor 16 KiB memcpy</text>
+
+  <rect x="360" y="234" width="240" height="25" rx="5" fill="#132238" stroke="#1e3a5f" stroke-width="0.9"/>
+  <text x="369" y="250" class="mono code">2. Golden hit -&gt; PROT_READ base memcpy</text>
+
+  <rect x="360" y="265" width="240" height="28" rx="5" fill="#17283b" stroke="#38bdf8" stroke-width="0.9"/>
+  <text x="369" y="283" class="mono code" fill="#bae6fd">3. Scratch -&gt; explicit_bzero+DONTNEED</text>
+
+  <!-- Bottom Card 1 Strip: KVM Stage-2 Protocol + Metrics -->
+  <rect x="42" y="318" width="570" height="90" rx="8" fill="#0b1523" stroke="#1d3557" stroke-width="1"/>
+  <text x="54" y="338" class="mono label" fill="#38bdf8">Stage-2 Manual Dirty-Log Protect (KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 = 3)</text>
+  <text x="54" y="357" class="mono code">KVM_GET_DIRTY_LOG(slot 0)  --&gt;  harvest 1 KiB bitmap  --&gt;  KVM_CLEAR_DIRTY_LOG (targeted re-arm)</text>
+  <text x="54" y="376" class="sans sub">Eliminates full-slot TLB shootdowns on clean pages &amp; works with # CONFIG_USERFAULTFD is not set.</text>
+  <text x="54" y="396" class="mono metric" fill="#38bdf8">Single EL1 Rewind: 1.75-1.79 us (56x &lt;100 us)  ·  38.05 GiB/s CoW  ·  Zero plaintext in ZRAM</text>
+
+  <!-- ======================================================================= -->
+  <!-- CARD 2 (TOP-RIGHT): KVM_MEM_READONLY 0-Duplication 4-Way Hive           -->
+  <!-- ======================================================================= -->
+  <rect x="650" y="108" width="606" height="316" rx="12" fill="url(#card-grad)" stroke="#1d4035" stroke-width="1.3"/>
+  <rect x="650" y="108" width="606" height="36" rx="12" fill="#0d261f"/>
+  <rect x="650" y="132" width="606" height="12" fill="#0d261f"/>
+  <line x1="650" y1="144" x2="1256" y2="144" stroke="#1b4d3e" stroke-width="1"/>
+  <circle cx="670" cy="126" r="5" fill="#34d399"/>
+  <text x="684" y="131" class="sans card-title">2. KVM_MEM_READONLY Zero-Duplication 4-Way Speculative Hive</text>
+  <rect x="1156" y="116" width="86" height="20" rx="10" fill="#0a3327" stroke="#34d399" stroke-width="0.9"/>
+  <text x="1199" y="130" text-anchor="middle" class="mono card-tag" fill="#6ee7b7">el1-guest</text>
+
+  <!-- Shared RO Slab Box -->
+  <rect x="668" y="158" width="570" height="54" rx="8" fill="#0b221c" stroke="#34d399" stroke-width="1.2"/>
+  <text x="682" y="178" class="mono label" fill="#6ee7b7">Arc&lt;ReadOnlyWeightSlab&gt;  (PROT_READ · Slot 1 KVM_MEM_READONLY · IPA 0x8000_0000)</text>
+  <text x="682" y="198" class="mono code">Identical HVA bound into all 4 KVM VMs  ·  HIVE_EL1_PAYLOAD + 64 MiB Weights  ·  0 B Duplication</text>
+
+  <!-- 4 Fan-out Arrows from RO Slab to KvmCell 0..3 -->
+  <line x1="734" y1="212" x2="734" y2="238" stroke="#34d399" stroke-width="1.6" marker-end="url(#arrow-emerald)"/>
+  <line x1="876" y1="212" x2="876" y2="238" stroke="#34d399" stroke-width="1.6" marker-end="url(#arrow-emerald)"/>
+  <line x1="1018" y1="212" x2="1018" y2="238" stroke="#34d399" stroke-width="1.6" marker-end="url(#arrow-emerald)"/>
+  <line x1="1160" y1="212" x2="1160" y2="238" stroke="#34d399" stroke-width="1.6" marker-end="url(#arrow-emerald)"/>
+
+  <!-- 4 Isolated KVM Cells -->
+  <rect x="668" y="242" width="134" height="72" rx="7" fill="#0c1522" stroke="#294854" stroke-width="1"/>
+  <text x="735" y="260" text-anchor="middle" class="mono label" fill="#6ee7b7">KvmCell 0 (A)</text>
+  <text x="735" y="276" text-anchor="middle" class="mono tiny">qcell-0 · 128 MiB</text>
+  <text x="735" y="291" text-anchor="middle" class="mono tiny">HVC #0 · AMX=0</text>
+  <text x="735" y="305" text-anchor="middle" class="sans tiny" fill="#34d399">Healthy</text>
+
+  <rect x="810" y="242" width="134" height="72" rx="7" fill="#0e1e26" stroke="#34d399" stroke-width="1.2"/>
+  <text x="877" y="260" text-anchor="middle" class="mono label" fill="#a7f3d0">KvmCell 1 (B)</text>
+  <text x="877" y="276" text-anchor="middle" class="mono tiny">qcell-1 · 128 MiB</text>
+  <text x="877" y="291" text-anchor="middle" class="mono tiny">promote -&gt; S1</text>
+  <text x="877" y="305" text-anchor="middle" class="sans tiny" fill="#34d399">Winner (0p copy)</text>
+
+  <rect x="952" y="242" width="134" height="72" rx="7" fill="#0c1522" stroke="#294854" stroke-width="1"/>
+  <text x="1019" y="260" text-anchor="middle" class="mono label" fill="#6ee7b7">KvmCell 2 (C)</text>
+  <text x="1019" y="276" text-anchor="middle" class="mono tiny">qcell-2 · 128 MiB</text>
+  <text x="1019" y="291" text-anchor="middle" class="mono tiny">HVC #0 · AMX=0</text>
+  <text x="1019" y="305" text-anchor="middle" class="sans tiny" fill="#34d399">Healthy</text>
+
+  <rect x="1094" y="242" width="144" height="72" rx="7" fill="#23121a" stroke="#fb7185" stroke-width="1.2"/>
+  <text x="1166" y="260" text-anchor="middle" class="mono label" fill="#fda4af">KvmCell 3 (Rogue)</text>
+  <text x="1166" y="276" text-anchor="middle" class="mono tiny">STR [0x8000_4000]</text>
+  <text x="1166" y="291" text-anchor="middle" class="mono tiny" fill="#fda4af">Stage-2 RO-TRAP</text>
+  <text x="1166" y="305" text-anchor="middle" class="sans tiny" fill="#fb7185">RO Slab Intact</text>
+
+  <!-- Bottom Card 2 Strip: MMIO Drain + P/E Affinity Metrics -->
+  <rect x="668" y="324" width="570" height="84" rx="8" fill="#0b1716" stroke="#1d4035" stroke-width="1"/>
+  <text x="680" y="343" class="mono label" fill="#34d399">ARM64 vcpu-&gt;mmio_needed Drain &amp; Cluster Pinning (CowForkPool)</text>
+  <text x="680" y="361" class="mono code">On RO-TRAP: immediate_exit=1 -&gt; 0-entry KVM_RUN (-EINTR) -&gt; 36x ONE_REG restore (34.33 us)</text>
+  <text x="680" y="380" class="mono code">Blizzard E (0..3): 98.25 us (0-base) / 168.33 us (4 MiB memcpy)  ·  179.5 us fused (P-cores)</text>
+  <text x="680" y="398" class="mono metric" fill="#34d399">Avalanche P (4..7): 58.63-70.04 us (0-base, 66.6 GiB/s) · 72.67 us (4 MiB memcpy, 53.8 GiB/s)</text>
+
+  <!-- ======================================================================= -->
+  <!-- CARD 3 (BOTTOM-LEFT): Hardware-Watchpoint TTD bc Pruning                -->
+  <!-- ======================================================================= -->
+  <rect x="24" y="442" width="606" height="310" rx="12" fill="url(#card-grad)" stroke="#4a3818" stroke-width="1.3"/>
+  <rect x="24" y="442" width="606" height="36" rx="12" fill="#261d0e"/>
+  <rect x="24" y="466" width="606" height="12" fill="#261d0e"/>
+  <line x1="24" y1="478" x2="630" y2="478" stroke="#523d17" stroke-width="1"/>
+  <circle cx="44" cy="460" r="5" fill="#fbbf24"/>
+  <text x="58" y="465" class="sans card-title">3. ARMv8-A Hardware-Watchpoint TTD &amp; O(1) bc Pruning</text>
+  <rect x="514" y="450" width="102" height="20" rx="10" fill="#362810" stroke="#fbbf24" stroke-width="0.9"/>
+  <text x="565" y="464" text-anchor="middle" class="mono card-tag" fill="#fde68a">worldfork-ttd</text>
+
+  <!-- Checkpoint Timeline Pruning Diagram -->
+  <rect x="42" y="492" width="570" height="122" rx="8" fill="#12141c" stroke="#3f3218" stroke-width="1"/>
+  <text x="54" y="511" class="mono label" fill="#fde68a">Reverse-Continue (bc) Backward Interval Scan: intersect(B_i, M_wp) = OR_w(B_i[w] &amp; M_wp[w])</text>
+
+  <!-- Timeline nodes cp[0]..cp[3] and intervals -->
+  <!-- cp[0] -->
+  <rect x="56" y="528" width="68" height="34" rx="6" fill="#1b2434" stroke="#94a3b8" stroke-width="1"/>
+  <text x="90" y="544" text-anchor="middle" class="mono code">cp[0]</text>
+  <text x="90" y="556" text-anchor="middle" class="mono tiny">tick 0</text>
+
+  <!-- Interval 0->1 (PRUNED) -->
+  <line x1="124" y1="545" x2="188" y2="545" stroke="#64748b" stroke-width="1.4" stroke-dasharray="4 3"/>
+  <rect x="131" y="529" width="52" height="16" rx="4" fill="#1e293b"/>
+  <text x="157" y="540" text-anchor="middle" class="mono tiny" fill="#94a3b8">PRUNED</text>
+  <text x="157" y="560" text-anchor="middle" class="mono tiny">B&amp;M = 0</text>
+
+  <!-- cp[1] -->
+  <rect x="190" y="528" width="68" height="34" rx="6" fill="#1b2434" stroke="#fbbf24" stroke-width="1.2"/>
+  <text x="224" y="544" text-anchor="middle" class="mono code" fill="#fde68a">cp[1]</text>
+  <text x="224" y="556" text-anchor="middle" class="mono tiny">HVC #0</text>
+
+  <!-- Interval 1->2 (HIT! REPLAY WITH DBGWCR) -->
+  <line x1="258" y1="545" x2="366" y2="545" stroke="#fbbf24" stroke-width="2.2" marker-end="url(#arrow-amber)"/>
+  <rect x="266" y="524" width="90" height="19" rx="4" fill="#3a290b" stroke="#fbbf24" stroke-width="0.9"/>
+  <text x="311" y="537" text-anchor="middle" class="mono tiny" fill="#fde68a">HIT! B&amp;M != 0</text>
+  <text x="311" y="560" text-anchor="middle" class="mono tiny" fill="#fbbf24">HW DBGWCR replay</text>
+
+  <!-- cp[2] -->
+  <rect x="370" y="528" width="68" height="34" rx="6" fill="#1b2434" stroke="#94a3b8" stroke-width="1"/>
+  <text x="404" y="544" text-anchor="middle" class="mono code">cp[2]</text>
+  <text x="404" y="556" text-anchor="middle" class="mono tiny">HVC #0</text>
+
+  <!-- Interval 2->3 (PRUNED) -->
+  <line x1="438" y1="545" x2="504" y2="545" stroke="#64748b" stroke-width="1.4" stroke-dasharray="4 3"/>
+  <rect x="445" y="529" width="54" height="16" rx="4" fill="#1e293b"/>
+  <text x="472" y="540" text-anchor="middle" class="mono tiny" fill="#94a3b8">PRUNED</text>
+  <text x="472" y="560" text-anchor="middle" class="mono tiny">B&amp;M = 0</text>
+
+  <!-- cp[3] / BRK #0 -->
+  <rect x="506" y="528" width="92" height="34" rx="6" fill="#2c161e" stroke="#fb7185" stroke-width="1.2"/>
+  <text x="552" y="544" text-anchor="middle" class="mono code" fill="#fda4af">T_cur BRK</text>
+  <text x="552" y="556" text-anchor="middle" class="mono tiny">crash PC</text>
+
+  <!-- Backward scan arrow beneath timeline -->
+  <path d="M 552 574 L 552 592 L 311 592 L 311 572" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#arrow-amber)"/>
+  <text x="434" y="604" text-anchor="middle" class="mono tiny" fill="#fde68a">O(1) 128-word scan skips untouched intervals (9/17 pruned in 16-phase bench)</text>
+
+  <!-- Lower 2 sub-boxes in Card 3 -->
+  <rect x="42" y="626" width="278" height="112" rx="8" fill="#0d131f" stroke="#3f3218" stroke-width="1"/>
+  <text x="54" y="646" class="mono label" fill="#fbbf24">HW Debug &amp; Cache Hygiene</text>
+  <text x="54" y="665" class="mono code">ID_AA64DFR0: 6 BRPs · 4 WRPs</text>
+  <text x="54" y="683" class="mono code">Exact 8B BAS + pow2 MASK (3..31)</text>
+  <text x="54" y="701" class="mono code">Z0 BRK: dc cvau + ic ivau (clean)</text>
+  <text x="54" y="719" class="mono metric" fill="#fbbf24">Z2 bc: 54.8-94.9 us · bs: 10.3 us</text>
+
+  <rect x="334" y="626" width="278" height="112" rx="8" fill="#0d131f" stroke="#3f3218" stroke-width="1"/>
+  <text x="346" y="646" class="mono label" fill="#fbbf24">Quiescent AMX Barrier</text>
+  <text x="346" y="665" class="mono code">AMX_CLR (0x0020_1221) pre-HVC</text>
+  <text x="346" y="683" class="mono code">SYS_IMP_APL_AMX_STATE_T &amp; 1 == 0</text>
+  <text x="346" y="701" class="mono code">KvmEl1Target == SimEl1Target</text>
+  <text x="346" y="719" class="mono metric" fill="#fde68a">263x-456x under 25 ms budget</text>
+
+  <!-- ======================================================================= -->
+  <!-- CARD 4 (BOTTOM-RIGHT): SEP DOMAIN_F11_VMSNAP Attestation                -->
+  <!-- ======================================================================= -->
+  <rect x="650" y="442" width="606" height="310" rx="12" fill="url(#card-grad)" stroke="#3b285c" stroke-width="1.3"/>
+  <rect x="650" y="442" width="606" height="36" rx="12" fill="#1e1533"/>
+  <rect x="650" y="466" width="606" height="12" fill="#1e1533"/>
+  <line x1="650" y1="478" x2="1256" y2="478" stroke="#452f6e" stroke-width="1"/>
+  <circle cx="670" cy="460" r="5" fill="#a78bfa"/>
+  <text x="684" y="465" class="sans card-title">4. 16 KiB BLAKE3 Merkle MAC &amp; SEP DOMAIN_F11_VMSNAP</text>
+  <rect x="1138" y="450" width="104" height="20" rx="10" fill="#2b1b4a" stroke="#a78bfa" stroke-width="0.9"/>
+  <text x="1190" y="464" text-anchor="middle" class="mono card-tag" fill="#ddd6fe">worldfork-sep</text>
+
+  <!-- Left Sub-Box: Merkle Tree Diagram -->
+  <rect x="668" y="492" width="286" height="172" rx="8" fill="#11101d" stroke="#3b285c" stroke-width="1"/>
+  <text x="680" y="511" class="mono label" fill="#ddd6fe">Keyed BLAKE3 Merkle MAC</text>
+
+  <!-- Root -->
+  <rect x="734" y="521" width="154" height="26" rx="5" fill="#2b1b4a" stroke="#a78bfa" stroke-width="1.1"/>
+  <text x="811" y="538" text-anchor="middle" class="mono code" fill="#ede9fe">commit_mac + digest H</text>
+
+  <!-- Internal nodes -->
+  <line x1="775" y1="547" x2="740" y2="566" stroke="#a78bfa" stroke-width="1.2"/>
+  <line x1="847" y1="547" x2="882" y2="566" stroke="#a78bfa" stroke-width="1.2"/>
+  <rect x="688" y="566" width="104" height="24" rx="5" fill="#1b1530" stroke="#7c3aed" stroke-width="0.9"/>
+  <text x="740" y="582" text-anchor="middle" class="mono tiny" fill="#ddd6fe">NODE (k_node)</text>
+  <rect x="830" y="566" width="104" height="24" rx="5" fill="#1b1530" stroke="#7c3aed" stroke-width="0.9"/>
+  <text x="882" y="582" text-anchor="middle" class="mono tiny" fill="#ddd6fe">RO Weights Hash</text>
+
+  <!-- Dirty Page Leaves -->
+  <line x1="720" y1="590" x2="700" y2="610" stroke="#7c3aed" stroke-width="1"/>
+  <line x1="760" y1="590" x2="780" y2="610" stroke="#7c3aed" stroke-width="1"/>
+  <rect x="678" y="610" width="52" height="22" rx="4" fill="#16192c" stroke="#38bdf8" stroke-width="0.8"/>
+  <text x="704" y="624" text-anchor="middle" class="mono tiny" fill="#7dd3fc">L_0 16K</text>
+  <rect x="752" y="610" width="56" height="22" rx="4" fill="#16192c" stroke="#38bdf8" stroke-width="0.8"/>
+  <text x="780" y="624" text-anchor="middle" class="mono tiny" fill="#7dd3fc">L_k 16K</text>
+  <rect x="830" y="610" width="104" height="22" rx="4" fill="#0d261f" stroke="#34d399" stroke-width="0.8"/>
+  <text x="882" y="624" text-anchor="middle" class="mono tiny" fill="#6ee7b7">Slot 1 RO Slab</text>
+
+  <text x="680" y="652" class="mono tiny" fill="#c4b5fd">O(log N) prove: 0.04 us · verify: 41.7 us</text>
+
+  <!-- Arrow from Merkle to sep-trustd -->
+  <line x1="954" y1="578" x2="978" y2="578" stroke="#a78bfa" stroke-width="1.8" marker-end="url(#arrow-violet)"/>
+
+  <!-- Right Sub-Box: sep-trustd & Pure-Rust P-256 Verify -->
+  <rect x="982" y="492" width="256" height="172" rx="8" fill="#11101d" stroke="#3b285c" stroke-width="1"/>
+  <text x="994" y="511" class="mono label" fill="#ddd6fe">sep-trustd Touch-ID Custody</text>
+  <text x="994" y="528" class="mono tiny">/run/sep-trustd/sock (SOCK_SEQPACKET)</text>
+
+  <rect x="994" y="538" width="232" height="30" rx="5" fill="#1d1633" stroke="#7c3aed" stroke-width="0.9"/>
+  <text x="1003" y="551" class="mono tiny" fill="#ede9fe">OP_UNSEAL_CAP -&gt; SEP_KEY_UNSEAL</text>
+  <text x="1003" y="563" class="mono tiny">KDF -&gt; volatile-zeroized MacKey</text>
+
+  <rect x="994" y="575" width="232" height="36" rx="5" fill="#23193f" stroke="#a78bfa" stroke-width="1"/>
+  <text x="1003" y="589" class="mono tiny" fill="#ede9fe">OP_SIGN_OUTCOME (DOMAIN_F11=2)</text>
+  <text x="1003" y="603" class="mono tiny" fill="#c4b5fd">SHA-256([0x02] || H) -&gt; P-256 DER</text>
+
+  <rect x="994" y="618" width="232" height="34" rx="5" fill="#141e2e" stroke="#38bdf8" stroke-width="0.9"/>
+  <text x="1003" y="632" class="mono tiny" fill="#bae6fd">Pure-Rust NIST P-256 ECDSA Verify</text>
+  <text x="1003" y="645" class="mono tiny">Pinned 65 B SEC1 key (ct_eq_pubkey)</text>
+
+  <!-- Bottom Card 4 Strip: Throughput & Zero-Residue Security -->
+  <rect x="668" y="676" width="570" height="62" rx="8" fill="#130f20" stroke="#3b285c" stroke-width="1"/>
+  <text x="680" y="696" class="mono metric" fill="#c4b5fd">Merkle MAC: 421.4 MiB/s (4 MiB = 9.49 ms) · 0 External Crypto Crates (BLAKE3 + SHA-256 + P-256)</text>
+  <text x="680" y="716" class="mono code">Mutex&lt;OwnedFd&gt; IPC · WirePod zero-padding ABI · Drop zeroization (MacKey, Hasher, frame buffers)</text>
+  <text x="680" y="732" class="sans tiny">Never opens /dev/sep-* directly; Touch-ID biometry enforced by sep-trustd.service (ABI v4).</text>
+
+  <!-- ======================================================================= -->
+  <!-- BOTTOM SUBSTRATE BAR: Stock linux-aurora 7.3 & Apple Silicon M2         -->
+  <!-- ======================================================================= -->
+  <rect x="24" y="772" width="1232" height="86" rx="12" fill="url(#kernel-grad)" stroke="#2b3d57" stroke-width="1.3"/>
+  <text x="42" y="794" class="sans label" fill="#94a3b8">UNMODIFIED HARDWARE &amp; KERNEL SUBSTRATE — Stock linux-aurora 7.3.0-11-1-ARCH on Apple Silicon M2 (J415 / T8112)</text>
+
+  <!-- Substrate Pill 1 -->
+  <rect x="42" y="805" width="286" height="40" rx="7" fill="#0d1827" stroke="#38bdf8" stroke-width="0.9"/>
+  <text x="54" y="822" class="mono code" fill="#7dd3fc">/dev/kvm (API=12 · IPA=36-bit)</text>
+  <text x="54" y="837" class="mono tiny">16 KiB Pages · 229/229 C ABI Parity</text>
+
+  <!-- Substrate Pill 2 -->
+  <rect x="344" y="805" width="290" height="40" rx="7" fill="#0d1e1b" stroke="#34d399" stroke-width="0.9"/>
+  <text x="356" y="822" class="mono code" fill="#6ee7b7">M2 Heterogeneous 8-Core SoC</text>
+  <text x="356" y="837" class="mono tiny">4x Blizzard E + 4x Avalanche P · 7.32 GiB</text>
+
+  <!-- Substrate Pill 3 -->
+  <rect x="650" y="805" width="292" height="40" rx="7" fill="#1e180d" stroke="#fbbf24" stroke-width="0.9"/>
+  <text x="662" y="822" class="mono code" fill="#fde68a">Aurora Apple AMX (BMAP_2 Bit 29)</text>
+  <text x="662" y="837" class="mono tiny">5 KiB X/Y/Z · 16K WB MMU · 10^7 Torture</text>
+
+  <!-- Substrate Pill 4 -->
+  <rect x="958" y="805" width="280" height="40" rx="7" fill="#1a1329" stroke="#a78bfa" stroke-width="0.9"/>
+  <text x="970" y="822" class="mono code" fill="#ddd6fe">Apple AGX GPU VRAM Isolation</text>
+  <text x="970" y="837" class="mono tiny">0 DRM FDs · 0 VMAs · 0 B card0 Delta</text>
+
+  <!-- Inter-Card Dataflow Connectors -->
+  <line x1="630" y1="266" x2="648" y2="266" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arrow-cyan)"/>
+  <line x1="327" y1="424" x2="327" y2="440" stroke="#fbbf24" stroke-width="1.6" marker-end="url(#arrow-amber)"/>
+  <line x1="953" y1="424" x2="953" y2="440" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#arrow-violet)"/>
+
+  <!-- Subtle vertical connectors from subsystem layer to kernel/hardware substrate -->
+  <line x1="185" y1="752" x2="185" y2="770" stroke="#38bdf8" stroke-width="1.4" opacity="0.75"/>
+  <line x1="489" y1="752" x2="489" y2="770" stroke="#34d399" stroke-width="1.4" opacity="0.75"/>
+  <line x1="796" y1="752" x2="796" y2="770" stroke="#fbbf24" stroke-width="1.4" opacity="0.75"/>
+  <line x1="1098" y1="752" x2="1098" y2="770" stroke="#a78bfa" stroke-width="1.4" opacity="0.75"/>
+</svg>
