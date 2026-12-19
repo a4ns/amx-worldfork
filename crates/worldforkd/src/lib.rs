@@ -11,3 +11,4 @@ pub mod amx_torture;
 pub mod ctl_server;
 pub mod gdb_server;
 pub mod gpu_audit;
+pub(crate) mod sys;

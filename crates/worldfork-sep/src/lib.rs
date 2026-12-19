@@ -12,7 +12,9 @@
 //!   and constant-time post-rewind MAC verification.
 
 pub mod blake3;
+pub mod p256;
 pub mod sep_mac;
+pub mod sha256;
 pub mod trustd;
 
 use core::fmt;
@@ -20,21 +22,41 @@ use core::fmt;
 use cow_fork::{DirtyBitmap, GuestMemoryArena, SnapshotId};
 
 pub use blake3::{Hasher as Blake3Hasher, KEY_LEN, OUT_LEN, ct_eq_32, derive_key, hash, hex_encode, keyed_hash};
+pub use p256::{
+    P256_DER_SIG_MAX, P256_PUBKEY_LEN, P256Error, parse_p256_der_signature, validate_p256_pubkey,
+    verify_p256_ecdsa_der,
+};
 pub use sep_mac::{
     DirtyPageRef, MAC_KEY_KDF_CONTEXT, MAX_UNSEALED_SECRET_LEN, MacKey, PageInclusionProof,
     ProofStep, SepMacError, SnapshotMac, SnapshotMerkleMac, SnapshotMerkleTree, SnapshotMetadata,
     compute_readonly_weights_hash, hash_dirty_bitmap,
 };
+pub use sha256::{Sha256, sha256_bytes};
 pub use trustd::{
     DEFAULT_RPC_TIMEOUT, DEFAULT_TRUSTD_SOCK, DOMAIN_F9_COMMIT, DOMAIN_F11_VMSNAP,
-    DOMAIN_F23_ARTIFACT, DerSignature, LoopbackTrustdListener, OP_CANCEL, OP_CHECKOUT_SECRET,
-    OP_SIGN_OUTCOME, OP_STATUS, OP_UNSEAL_CAP, SEP_KEY_DIGEST_LEN, SEP_KEY_IFACE_VERSION,
-    SEP_KEY_PUB_LEN, SEP_KEY_SEALED_MAX, SEP_KEY_SECRET_MAX, SEP_KEY_SIG_MAX, SUMMARY_MAX_LEN,
-    SepTrustdClient, SignOutcomeReq, SignOutcomeResp, StatusPayload, TRUSTD_MAX_FRAME_LEN,
-    TRUSTD_PROTO_MAGIC, TRUSTD_PROTO_VERSION, TrustReqHeader, TrustRespHeader, TrustdError,
-    UnsealedSecret, encode_summary_utf8, recv_req_frame, send_resp_frame, socketpair_seqpacket,
-    wire_struct_bytes,
+    DOMAIN_F21_VEROGLASS, DOMAIN_F23_ARTIFACT, DOMAIN_SSH_AGENT, DerSignature,
+    LoopbackTrustdListener, OP_CANCEL, OP_CHECKOUT_SECRET, OP_SIGN_OUTCOME, OP_STATUS,
+    OP_UNSEAL_CAP, SEP_KEY_DIGEST_LEN, SEP_KEY_IFACE_VERSION, SEP_KEY_PUB_LEN, SEP_KEY_SEALED_MAX,
+    SEP_KEY_SECRET_MAX, SEP_KEY_SIG_MAX, SUMMARY_MAX_LEN, SepTrustdClient, SignOutcomeReq,
+    SignOutcomeResp, StatusPayload, TRUSTD_MAX_FRAME_LEN, TRUSTD_PROTO_MAGIC, TRUSTD_PROTO_VERSION,
+    TrustReqHeader, TrustRespHeader, TrustdError, UnsealedSecret, WirePod, encode_summary_utf8,
+    recv_req_frame, send_resp_frame, socketpair_seqpacket, wire_struct_bytes,
 };
+
+/// Computes the canonical `sep-trustd` domain-separated attestation signing digest
+/// `SHA-256([domain_sep] || digest_h)` (exact 33-byte preimage) signed by `sep-trustd`
+/// under `commit_key` domains (`DOMAIN_F9_COMMIT=1`, `DOMAIN_F11_VMSNAP=2`,
+/// `DOMAIN_F23_ARTIFACT=3`, `DOMAIN_F21_VEROGLASS=5`).
+#[must_use]
+pub fn domain_separated_attestation_digest(
+    domain_sep: u8,
+    digest_h: &[u8; SEP_KEY_DIGEST_LEN],
+) -> [u8; SEP_KEY_DIGEST_LEN] {
+    let mut preimage = [0u8; 1 + SEP_KEY_DIGEST_LEN];
+    preimage[0] = domain_sep;
+    preimage[1..].copy_from_slice(digest_h);
+    sha256::sha256_bytes(&preimage)
+}
 
 /// Errors produced by end-to-end [`SnapshotAttestationBridge`] operations.
 #[derive(Debug)]
@@ -103,7 +125,8 @@ pub struct AttestedSnapshotCommit {
     pub sep_abi_ver: u32,
     /// Pinned uncompressed SEC1 P-256 public key (`65 B`) reported by `sep-trustd`.
     pub signer_pubkey: [u8; SEP_KEY_PUB_LEN],
-    /// Hardware ECDSA P-256 DER signature over `mac.attestation_digest` (`SEP_KEY_SIGN`).
+    /// Hardware ECDSA P-256 DER signature over
+    /// `SHA-256([domain_sep] || mac.attestation_digest)` (`SEP_KEY_SIGN`).
     pub signature_der: DerSignature,
 }
 
@@ -192,13 +215,16 @@ impl SnapshotAttestationBridge {
         Self::attest_dirty_snapshot(client, key, arena, &bitmap, metadata, timeout_ms)
     }
 
-    /// Verifies domain metadata, signature framing, RO weight slab hash, and constant-time
-    /// `16 KiB` BLAKE3 Merkle MAC of an [`AttestedSnapshotCommit`] against live guest RAM.
+    /// Verifies domain metadata, pinned SEP P-256 public key (constant-time), canonical
+    /// ASN.1 DER ECDSA P-256 signature over `SHA-256([commit.domain_sep] || commit.mac.attestation_digest)`,
+    /// RO weight slab hash, and constant-time `16 KiB` BLAKE3 Merkle MAC of an
+    /// [`AttestedSnapshotCommit`] against live guest RAM.
     pub fn verify_attested_snapshot(
         key: &MacKey,
         arena: &GuestMemoryArena,
         dirty_bitmap: &DirtyBitmap,
         commit: &AttestedSnapshotCommit,
+        expected_pubkey: &[u8; SEP_KEY_PUB_LEN],
     ) -> Result<(), BridgeError> {
         if commit.domain_sep != DOMAIN_F11_VMSNAP {
             return Err(BridgeError::InvalidAttestation(
@@ -211,14 +237,49 @@ impl SnapshotAttestationBridge {
                 minimum: SEP_KEY_IFACE_VERSION,
             });
         }
-        if commit.signature_der.len == 0 || commit.signature_der.len > SEP_KEY_SIG_MAX {
+        if !ct_eq_pubkey(&commit.signer_pubkey, expected_pubkey) {
             return Err(BridgeError::InvalidAttestation(
-                "missing or out-of-range DER signature",
+                "commit signer_pubkey does not match pinned SEP public key",
             ));
         }
+        if commit.signature_der.len == 0
+            || commit.signature_der.len > SEP_KEY_SIG_MAX
+            || !commit.signature_der.is_plausible_ecdsa_der()
+        {
+            return Err(BridgeError::InvalidAttestation(
+                "missing or malformed ASN.1 DER ECDSA P-256 signature",
+            ));
+        }
+        let signed_digest =
+            domain_separated_attestation_digest(commit.domain_sep, &commit.mac.attestation_digest);
+        p256::verify_p256_ecdsa_der(
+            expected_pubkey,
+            &signed_digest,
+            commit.signature_der.as_slice(),
+        )
+        .map_err(|err| match err {
+            P256Error::InvalidPublicKey(msg) | P256Error::InvalidDerSignature(msg) => {
+                BridgeError::InvalidAttestation(msg)
+            }
+            P256Error::PointNotOnCurve => {
+                BridgeError::InvalidAttestation("pinned SEP public key is not on NIST P-256")
+            }
+            P256Error::SignatureVerificationFailed => BridgeError::InvalidAttestation(
+                "ECDSA P-256 signature verification failed over domain-separated attestation_digest",
+            ),
+        })?;
         SnapshotMerkleMac::verify_arena(key, arena, dirty_bitmap, &commit.mac)?;
         Ok(())
     }
+}
+
+#[inline]
+fn ct_eq_pubkey(a: &[u8; SEP_KEY_PUB_LEN], b: &[u8; SEP_KEY_PUB_LEN]) -> bool {
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    core::hint::black_box(diff) == 0
 }
 
 #[cfg(test)]
@@ -258,8 +319,9 @@ mod tests {
 
         let sealed_blob = b"mock-ecies-sealed-f11-key-handle-blob";
         let unsealed_secret = b"f11-touchid-unsealed-ephemeral-32b-secret!";
-        let mock_pubkey = [0x04u8; SEP_KEY_PUB_LEN];
-        let mock_der_sig = [0x30u8, 0x06, 0x02, 0x01, 0x2A, 0x02, 0x01, 0x7F];
+        let test_priv = [0x33u8; 32];
+        let test_nonce = [0x44u8; 32];
+        let mock_pubkey = p256::test_signer::pubkey_from_scalar(&test_priv);
 
         let server = thread::spawn(move || {
             let conn = listener.accept().expect("accept");
@@ -306,13 +368,18 @@ mod tests {
             assert!(summary.contains("f11-snap#1"));
             assert!(summary.contains("dirty=5p(80KiB)"));
 
+            // Match live `sep-trustd::broker::domain_separated_attestation_digest`:
+            // sign `SHA-256([req.domain_sep] || req.digest_h)` (exact 33-byte preimage).
+            let dom_digest = domain_separated_attestation_digest(req.domain_sep, &req.digest_h);
+            let der_sig =
+                p256::test_signer::sign_der_with_nonce(&test_priv, &test_nonce, &dom_digest);
             let mut resp = SignOutcomeResp {
-                sig_len: mock_der_sig.len() as u32,
+                sig_len: der_sig.len() as u32,
                 signature: [0u8; SEP_KEY_SIG_MAX],
             };
-            resp.signature[..mock_der_sig.len()].copy_from_slice(&mock_der_sig);
+            resp.signature[..der_sig.len()].copy_from_slice(&der_sig);
             send_resp_frame(fd, 0, wire_struct_bytes(&resp)).expect("resp sign");
-            req.digest_h
+            (req.digest_h, der_sig)
         });
 
         // Client side: connect over real AF_UNIX SOCK_SEQPACKET socket.
@@ -353,19 +420,25 @@ mod tests {
         )
         .expect("attest_arena_dirty");
 
-        let signed_digest = server.join().expect("mock daemon");
+        let (signed_digest, expected_der_sig) = server.join().expect("mock daemon");
         assert_eq!(signed_digest, commit.mac.attestation_digest);
         assert_eq!(commit.domain_sep, DOMAIN_F11_VMSNAP);
         assert_eq!(commit.signer_pubkey, mock_pubkey);
-        assert_eq!(commit.signature_der.as_slice(), &mock_der_sig);
+        assert_eq!(commit.signature_der.as_slice(), expected_der_sig.as_slice());
         assert!(commit.signature_der.is_plausible_ecdsa_der());
 
         // Capture delta into SnapshotTree, verify intact, tamper, verify failure, rewind, verify ok.
         let s1 = snap_tree
             .capture_delta(snap_tree.root(), &mut arena)
             .expect("capture_delta");
-        SnapshotAttestationBridge::verify_attested_snapshot(&mac_key, &arena, &dirty_bm, &commit)
-            .expect("verify intact");
+        SnapshotAttestationBridge::verify_attested_snapshot(
+            &mac_key,
+            &arena,
+            &dirty_bm,
+            &commit,
+            &mock_pubkey,
+        )
+        .expect("verify intact");
 
         arena
             .cow_ram_mut()
@@ -373,7 +446,11 @@ mod tests {
             .expect("tamper");
         assert!(matches!(
             SnapshotAttestationBridge::verify_attested_snapshot(
-                &mac_key, &arena, &dirty_bm, &commit
+                &mac_key,
+                &arena,
+                &dirty_bm,
+                &commit,
+                &mock_pubkey,
             ),
             Err(BridgeError::Mac(SepMacError::MacMismatch))
         ));
@@ -381,10 +458,16 @@ mod tests {
         snap_tree
             .rewind_in_place(&mut arena, s1, s1)
             .expect("rewind to s1");
-        SnapshotAttestationBridge::verify_attested_snapshot(&mac_key, &arena, &dirty_bm, &commit)
-            .expect("verify post-rewind");
+        SnapshotAttestationBridge::verify_attested_snapshot(
+            &mac_key,
+            &arena,
+            &dirty_bm,
+            &commit,
+            &mock_pubkey,
+        )
+        .expect("verify post-rewind");
 
-        // Reject domain_sep spoofing and empty signature framing.
+        // Reject domain_sep spoofing, empty/garbage signature, wrong pinned pubkey, and forged ECDSA sig.
         let mut wrong_domain = commit.clone();
         wrong_domain.domain_sep = DOMAIN_F9_COMMIT;
         assert!(matches!(
@@ -392,7 +475,121 @@ mod tests {
                 &mac_key,
                 &arena,
                 &dirty_bm,
-                &wrong_domain
+                &wrong_domain,
+                &mock_pubkey,
+            ),
+            Err(BridgeError::InvalidAttestation(_))
+        ));
+
+        let mut garbage_sig_zero_pub = commit.clone();
+        garbage_sig_zero_pub.signer_pubkey = [0u8; SEP_KEY_PUB_LEN];
+        garbage_sig_zero_pub.signature_der = DerSignature {
+            bytes: [0u8; SEP_KEY_SIG_MAX],
+            len: 1,
+        };
+        assert!(matches!(
+            SnapshotAttestationBridge::verify_attested_snapshot(
+                &mac_key,
+                &arena,
+                &dirty_bm,
+                &garbage_sig_zero_pub,
+                &[0u8; SEP_KEY_PUB_LEN],
+            ),
+            Err(BridgeError::InvalidAttestation(_))
+        ));
+
+        let other_priv = [0x55u8; 32];
+        let other_pubkey = p256::test_signer::pubkey_from_scalar(&other_priv);
+        assert!(matches!(
+            SnapshotAttestationBridge::verify_attested_snapshot(
+                &mac_key,
+                &arena,
+                &dirty_bm,
+                &commit,
+                &other_pubkey,
+            ),
+            Err(BridgeError::InvalidAttestation(_))
+        ));
+
+        // Valid DER signature created by a different private key over the domain-separated digest
+        // must fail ECDSA verification.
+        let mut wrong_key_sig = commit.clone();
+        let dom_digest =
+            domain_separated_attestation_digest(commit.domain_sep, &commit.mac.attestation_digest);
+        let forged_der =
+            p256::test_signer::sign_der_with_nonce(&other_priv, &test_nonce, &dom_digest);
+        wrong_key_sig.signature_der = DerSignature {
+            bytes: [0u8; SEP_KEY_SIG_MAX],
+            len: forged_der.len(),
+        };
+        wrong_key_sig.signature_der.bytes[..forged_der.len()].copy_from_slice(&forged_der);
+        assert!(matches!(
+            SnapshotAttestationBridge::verify_attested_snapshot(
+                &mac_key,
+                &arena,
+                &dirty_bm,
+                &wrong_key_sig,
+                &mock_pubkey,
+            ),
+            Err(BridgeError::InvalidAttestation(_))
+        ));
+
+        // Signature over RAW `attestation_digest` (without `SHA-256([DOMAIN_F11_VMSNAP] || digest)`)
+        // MUST fail verification (enforces live `sep-trustd` wire parity).
+        let mut raw_digest_sig = commit.clone();
+        let raw_der = p256::test_signer::sign_der_with_nonce(
+            &test_priv,
+            &test_nonce,
+            &commit.mac.attestation_digest,
+        );
+        raw_digest_sig.signature_der = DerSignature {
+            bytes: [0u8; SEP_KEY_SIG_MAX],
+            len: raw_der.len(),
+        };
+        raw_digest_sig.signature_der.bytes[..raw_der.len()].copy_from_slice(&raw_der);
+        assert!(matches!(
+            SnapshotAttestationBridge::verify_attested_snapshot(
+                &mac_key,
+                &arena,
+                &dirty_bm,
+                &raw_digest_sig,
+                &mock_pubkey,
+            ),
+            Err(BridgeError::InvalidAttestation(_))
+        ));
+
+        // Signature computed under a different domain separator (`DOMAIN_F9_COMMIT`) inside
+        // SHA-256 MUST fail even when `commit.domain_sep` claims `DOMAIN_F11_VMSNAP`.
+        let mut cross_domain_sig = commit.clone();
+        let f9_digest =
+            domain_separated_attestation_digest(DOMAIN_F9_COMMIT, &commit.mac.attestation_digest);
+        let f9_der = p256::test_signer::sign_der_with_nonce(&test_priv, &test_nonce, &f9_digest);
+        cross_domain_sig.signature_der = DerSignature {
+            bytes: [0u8; SEP_KEY_SIG_MAX],
+            len: f9_der.len(),
+        };
+        cross_domain_sig.signature_der.bytes[..f9_der.len()].copy_from_slice(&f9_der);
+        assert!(matches!(
+            SnapshotAttestationBridge::verify_attested_snapshot(
+                &mac_key,
+                &arena,
+                &dirty_bm,
+                &cross_domain_sig,
+                &mock_pubkey,
+            ),
+            Err(BridgeError::InvalidAttestation(_))
+        ));
+
+        // Single-bit flip in attestation_digest must fail ECDSA verification before MAC check.
+        let mut bad_digest = commit.clone();
+        bad_digest.mac.attestation_digest[0] ^= 0x01;
+        assert!(matches!(
+            SnapshotAttestationBridge::verify_attested_snapshot(
+                &mac_key,
+                &arena,
+                &dirty_bm,
+                &bad_digest,
+                &mock_pubkey,
             ),
             Err(BridgeError::InvalidAttestation(_))
         ));
@@ -404,7 +601,8 @@ mod tests {
                 &mac_key,
                 &arena,
                 &dirty_bm,
-                &empty_sig
+                &empty_sig,
+                &mock_pubkey,
             ),
             Err(BridgeError::InvalidAttestation(_))
         ));

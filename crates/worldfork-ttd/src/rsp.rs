@@ -17,6 +17,12 @@ use crate::hw_debug::{BreakpointKind, WatchKind};
 /// Maximum RSP packet payload advertised via `qSupported` (`PacketSize=4000` = `16 KiB`).
 pub const RSP_MAX_PACKET_SIZE: usize = 0x4000;
 
+/// Hard cap on buffered wire bytes inside [`RspFramer`] (`RSP_MAX_PACKET_SIZE * 2 + 16`).
+pub const RSP_MAX_FRAME_BUFFER_SIZE: usize = RSP_MAX_PACKET_SIZE * 2 + 16;
+
+/// Maximum guest memory read length (`m<addr>,<len>`) whose hex reply fits within [`RSP_MAX_PACKET_SIZE`].
+pub const RSP_MAX_READ_MEMORY_LEN: usize = (RSP_MAX_PACKET_SIZE - 4) / 2;
+
 /// GDB RSP `qSupported` server capability reply advertising time-travel & watchpoint support.
 pub const RSP_SUPPORTED_FEATURES: &str = "PacketSize=4000;QStartNoAckMode+;hwbreak+;swbreak+;vContSupported+;ReverseStep+;ReverseContinue+;qXfer:features:read+";
 
@@ -214,28 +220,308 @@ pub enum RspFrameEvent {
     Packet(Vec<u8>),
     /// Packet arrived with an invalid checksum (server should emit `-` if ACK mode active).
     BadChecksum { expected: u8, actual: u8 },
+    /// Incoming frame exceeded [`RSP_MAX_FRAME_BUFFER_SIZE`] and was dropped.
+    PacketTooLarge,
 }
 
-/// Incremental streaming GDB RSP packet framer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DropState {
+    #[default]
+    None,
+    /// Discarding body bytes of an oversized `$...` frame until `#` (end) or `$` (resync).
+    Body,
+    /// Discarding the remaining `1` or `2` checksum bytes after `#` unless interrupted by `$`.
+    Checksum(u8),
+}
+
+/// Incremental streaming GDB RSP packet framer with bounded buffer memory.
 #[derive(Clone, Debug, Default)]
 pub struct RspFramer {
     buf: Vec<u8>,
+    drop_state: DropState,
+    oversized_pending: bool,
 }
 
 impl RspFramer {
     /// Create a fresh empty RSP stream framer.
     #[must_use]
     pub fn new() -> Self {
-        Self { buf: Vec::new() }
+        Self {
+            buf: Vec::new(),
+            drop_state: DropState::None,
+            oversized_pending: false,
+        }
     }
 
-    /// Append incoming bytes from a socket/pipe into the framer buffer.
+    /// Number of unconsumed wire bytes currently held in the framer buffer.
+    #[inline]
+    #[must_use]
+    pub fn buffered_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// If `self.buf` begins with `$` and another `$` precedes `#`, discard the truncated prefix
+    /// up to the newer `$`. Returns `true` if any bytes were dropped.
+    fn compact_truncated_prefix(&mut self) -> bool {
+        if self.buf.first() != Some(&b'$') {
+            return false;
+        }
+        if let Some(rel) = self.buf[1..].iter().position(|&b| b == b'$' || b == b'#')
+            && self.buf[1 + rel] == b'$'
+        {
+            self.buf.drain(..1 + rel);
+            return true;
+        }
+        false
+    }
+
+    /// Ingest as many bytes from `bytes` as fit within [`RSP_MAX_FRAME_BUFFER_SIZE`] without
+    /// silently dropping valid pipelined packets when `self.buf` already holds unpopped complete
+    /// event(s). Returns the exact number of bytes consumed from `bytes`.
+    ///
+    /// Callers streaming chunks should loop calling `push_partial` and draining
+    /// `while let Some(ev) = framer.next_event()` until the entire chunk is consumed.
+    pub fn push_partial(&mut self, bytes: &[u8]) -> usize {
+        let total = bytes.len();
+        let mut rem = bytes;
+
+        while !rem.is_empty() {
+            match self.drop_state {
+                DropState::Body => {
+                    if let Some(pos) = rem.iter().position(|&b| b == b'$' || b == b'#') {
+                        if rem[pos] == b'$' {
+                            self.drop_state = DropState::None;
+                            rem = &rem[pos..];
+                        } else {
+                            self.drop_state = DropState::Checksum(2);
+                            rem = &rem[pos + 1..];
+                        }
+                    } else {
+                        rem = &[];
+                        break;
+                    }
+                }
+                DropState::Checksum(mut need) => {
+                    let mut consumed = 0usize;
+                    while need > 0 && consumed < rem.len() {
+                        if rem[consumed] == b'$' {
+                            need = 0;
+                            break;
+                        }
+                        consumed += 1;
+                        need -= 1;
+                    }
+                    rem = &rem[consumed..];
+                    self.drop_state = if need == 0 {
+                        DropState::None
+                    } else {
+                        DropState::Checksum(need)
+                    };
+                }
+                DropState::None => {
+                    // Discard any leading stray bytes already at the front of `self.buf`.
+                    if let Some(&first) = self.buf.first()
+                        && !matches!(first, b'+' | b'-' | RSP_INTERRUPT_BYTE | b'$')
+                    {
+                        let next_delim = self
+                            .buf
+                            .iter()
+                            .position(|&b| matches!(b, b'+' | b'-' | RSP_INTERRUPT_BYTE | b'$'))
+                            .unwrap_or(self.buf.len());
+                        self.buf.drain(..next_delim);
+                        continue;
+                    }
+
+                    // When no frame is buffered, skip leading stray bytes without allocating.
+                    if self.buf.is_empty() {
+                        let start = rem
+                            .iter()
+                            .position(|&b| matches!(b, b'+' | b'-' | RSP_INTERRUPT_BYTE | b'$'))
+                            .unwrap_or(rem.len());
+                        rem = &rem[start..];
+                        if rem.is_empty() {
+                            break;
+                        }
+                    }
+
+                    let avail = RSP_MAX_FRAME_BUFFER_SIZE.saturating_sub(self.buf.len());
+                    if rem.len() <= avail {
+                        self.buf.extend_from_slice(rem);
+                        rem = &[];
+                        break;
+                    }
+
+                    // Adding all of `rem` would exceed the hard cap: first resync any truncated
+                    // `$...$...` prefix already in `self.buf`.
+                    if self.compact_truncated_prefix() {
+                        continue;
+                    }
+
+                    if self.buf.is_empty() {
+                        if rem[0] == b'$' {
+                            let scan_limit = RSP_MAX_FRAME_BUFFER_SIZE.min(rem.len());
+                            if let Some(rel) = rem[1..scan_limit]
+                                .iter()
+                                .position(|&b| b == b'$' || b == b'#')
+                            {
+                                if rem[1 + rel] == b'$' {
+                                    rem = &rem[1 + rel..];
+                                    continue;
+                                }
+                                let hash_pos = 1 + rel;
+                                if hash_pos + 3 <= RSP_MAX_FRAME_BUFFER_SIZE {
+                                    let frame_len = if rem.get(hash_pos + 1) == Some(&b'$') {
+                                        hash_pos + 2
+                                    } else {
+                                        hash_pos + 3
+                                    };
+                                    if frame_len <= rem.len() {
+                                        self.buf.extend_from_slice(&rem[..frame_len]);
+                                        rem = &rem[frame_len..];
+                                        continue;
+                                    }
+                                }
+                            }
+                            self.oversized_pending = true;
+                            self.drop_state = DropState::Body;
+                            rem = &rem[1..];
+                            continue;
+                        }
+                        // `rem[0]` is `+`, `-`, or `0x03`, and `rem.len() > avail`: buffer up to
+                        // `avail` bytes and let the caller drain `next_event()` before continuing.
+                        self.buf.extend_from_slice(&rem[..avail]);
+                        rem = &rem[avail..];
+                        break;
+                    }
+
+                    if self.buf[0] == b'$' {
+                        match self.buf[1..].iter().position(|&b| b == b'#') {
+                            None => {
+                                let scan_len = avail.min(rem.len());
+                                if let Some(rel) = rem[..scan_len]
+                                    .iter()
+                                    .position(|&b| b == b'$' || b == b'#')
+                                {
+                                    if rem[rel] == b'$' {
+                                        self.buf.clear();
+                                        rem = &rem[rel..];
+                                        continue;
+                                    }
+                                    if rel + 3 <= avail {
+                                        let take = if rem.get(rel + 1) == Some(&b'$') {
+                                            rel + 2
+                                        } else {
+                                            rel + 3
+                                        };
+                                        if take <= rem.len() {
+                                            self.buf.extend_from_slice(&rem[..take]);
+                                            rem = &rem[take..];
+                                            continue;
+                                        }
+                                    }
+                                    // `#` landed within `avail`, but its 2 checksum bytes exceed
+                                    // `RSP_MAX_FRAME_BUFFER_SIZE`: drop this oversized frame and
+                                    // discard its 2 trailing checksum bytes.
+                                    self.buf.clear();
+                                    self.oversized_pending = true;
+                                    self.drop_state = DropState::Checksum(2);
+                                    rem = &rem[rel + 1..];
+                                    continue;
+                                }
+                                // Incomplete `$...` frame exceeded the hard cap.
+                                self.buf.clear();
+                                self.oversized_pending = true;
+                                self.drop_state = DropState::Body;
+                                continue;
+                            }
+                            Some(rel) => {
+                                let hash_idx = 1 + rel;
+                                if hash_idx + 3 > RSP_MAX_FRAME_BUFFER_SIZE {
+                                    if self.buf.get(hash_idx + 1) == Some(&b'$') {
+                                        self.buf.drain(..hash_idx + 1);
+                                        self.oversized_pending = true;
+                                        continue;
+                                    }
+                                    let need = (hash_idx + 3).saturating_sub(self.buf.len()) as u8;
+                                    self.buf.clear();
+                                    self.oversized_pending = true;
+                                    self.drop_state = DropState::Checksum(need);
+                                    continue;
+                                }
+                                if self.buf.len() < hash_idx + 3
+                                    && self.buf.get(hash_idx + 1) != Some(&b'$')
+                                {
+                                    // `self.buf` holds a valid `$...#` or `$...#x` prefix whose
+                                    // complete length fits within `RSP_MAX_FRAME_BUFFER_SIZE`:
+                                    // append the remaining checksum bytes (stopping at any `$`
+                                    // resync delimiter, including `$` itself so `next_event()`
+                                    // emits `BadChecksum` and resyncs cleanly).
+                                    let missing = (hash_idx + 3) - self.buf.len();
+                                    let mut take = 0usize;
+                                    while take < missing {
+                                        if rem[take] == b'$' {
+                                            take += 1;
+                                            break;
+                                        }
+                                        take += 1;
+                                    }
+                                    self.buf.extend_from_slice(&rem[..take]);
+                                    rem = &rem[take..];
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
+                    // `self.buf` already holds at least one complete unpopped event and `rem`
+                    // does not fit in the remaining capacity: stop here so the caller can drain
+                    // `next_event()` before pushing the remaining bytes.
+                    break;
+                }
+            }
+        }
+
+        total - rem.len()
+    }
+
+    /// Append incoming bytes from a socket/pipe into the framer buffer while strictly
+    /// enforcing the hard cap [`RSP_MAX_FRAME_BUFFER_SIZE`].
+    ///
+    /// Prefer [`Self::push_partial`] in streaming loops so pipelined packets following a near-cap
+    /// frame can be drained between pushes instead of hitting the single-buffer saturation limit.
     pub fn push(&mut self, bytes: &[u8]) {
-        self.buf.extend_from_slice(bytes);
+        let consumed = self.push_partial(bytes);
+        let rem = &bytes[consumed..];
+        if rem.is_empty() {
+            return;
+        }
+        // `self.buf` already holds unpopped complete event(s). If `rem` begins an oversized
+        // `$...` frame, drop only that frame while preserving buffered data.
+        if rem[0] == b'$' {
+            let scan_limit = RSP_MAX_FRAME_BUFFER_SIZE.min(rem.len());
+            let completes_in_cap = rem[1..scan_limit]
+                .iter()
+                .position(|&b| b == b'$' || b == b'#')
+                .is_some_and(|rel| {
+                    rem[1 + rel] == b'$' || 1 + rel + 3 <= RSP_MAX_FRAME_BUFFER_SIZE
+                });
+            if !completes_in_cap {
+                self.oversized_pending = true;
+                self.drop_state = DropState::Body;
+                let _ = self.push_partial(&rem[1..]);
+                return;
+            }
+        }
+        // Saturated with unpopped events; strictly refuse unbounded growth.
+        self.oversized_pending = true;
     }
 
     /// Pop the next complete [`RspFrameEvent`], or `None` if more bytes are needed.
     pub fn next_event(&mut self) -> Option<RspFrameEvent> {
+        if self.oversized_pending {
+            self.oversized_pending = false;
+            return Some(RspFrameEvent::PacketTooLarge);
+        }
         loop {
             let first = *self.buf.first()?;
             match first {
@@ -252,10 +538,48 @@ impl RspFramer {
                     return Some(RspFrameEvent::Interrupt);
                 }
                 b'$' => {
-                    // Locate `#` delimiter and ensure 2 trailing checksum hex digits exist.
-                    let hash_pos = self.buf[1..].iter().position(|&b| b == b'#')?;
-                    let hash_idx = 1 + hash_pos;
+                    // Locate `#` end delimiter or an intervening `$` packet resync delimiter.
+                    let Some(delim_rel) =
+                        self.buf[1..].iter().position(|&b| b == b'#' || b == b'$')
+                    else {
+                        if self.buf.len() + 3 > RSP_MAX_FRAME_BUFFER_SIZE {
+                            self.buf.clear();
+                            self.drop_state = DropState::Body;
+                            return Some(RspFrameEvent::PacketTooLarge);
+                        }
+                        return None;
+                    };
+                    let delim_idx = 1 + delim_rel;
+                    if self.buf[delim_idx] == b'$' {
+                        // Discard truncated prefix up to the newer `$` per GDB RSP resync rules.
+                        self.buf.drain(..delim_idx);
+                        continue;
+                    }
+
+                    let hash_idx = delim_idx;
+                    if self.buf.get(hash_idx + 1) == Some(&b'$') {
+                        let actual = rsp_checksum(&self.buf[1..hash_idx]);
+                        self.buf.drain(..hash_idx + 1);
+                        return Some(RspFrameEvent::BadChecksum {
+                            expected: 0,
+                            actual,
+                        });
+                    }
+                    if self.buf.get(hash_idx + 2) == Some(&b'$') {
+                        let actual = rsp_checksum(&self.buf[1..hash_idx]);
+                        self.buf.drain(..hash_idx + 2);
+                        return Some(RspFrameEvent::BadChecksum {
+                            expected: 0,
+                            actual,
+                        });
+                    }
                     if self.buf.len() < hash_idx + 3 {
+                        if hash_idx + 3 > RSP_MAX_FRAME_BUFFER_SIZE {
+                            let rem = (hash_idx + 3 - self.buf.len()) as u8;
+                            self.buf.clear();
+                            self.drop_state = DropState::Checksum(rem);
+                            return Some(RspFrameEvent::PacketTooLarge);
+                        }
                         return None;
                     }
                     let payload = self.buf[1..hash_idx].to_vec();
@@ -281,8 +605,16 @@ impl RspFramer {
                     }
                 }
                 _ => {
-                    // Discard stray garbage before next framing delimiter per GDB RSP spec.
-                    self.buf.remove(0);
+                    // Discard stray garbage before next framing delimiter in a single drain.
+                    let next_delim = self
+                        .buf
+                        .iter()
+                        .position(|&b| matches!(b, b'+' | b'-' | RSP_INTERRUPT_BYTE | b'$'))
+                        .unwrap_or(self.buf.len());
+                    self.buf.drain(..next_delim);
+                    if self.buf.is_empty() {
+                        return None;
+                    }
                 }
             }
         }
@@ -917,5 +1249,176 @@ mod tests {
             parse_command(b"qSomeUnknownExtension"),
             Ok(RspCommand::Unknown("qSomeUnknownExtension".to_string()))
         );
+    }
+
+    #[test]
+    fn framer_enforces_hard_cap_drops_oversized_frame_and_resyncs() {
+        let mut framer = RspFramer::new();
+
+        // 1. Streaming `$` + 100 KiB payload without `#` must never exceed hard cap and must
+        //    emit exactly one `PacketTooLarge` for the dropped frame, then resync cleanly after `#00`.
+        framer.push(b"$");
+        let chunk = vec![b'a'; 4096];
+        let mut oversized_count = 0usize;
+        for _ in 0..25 {
+            framer.push(&chunk);
+            assert!(
+                framer.buffered_len() <= RSP_MAX_FRAME_BUFFER_SIZE,
+                "framer buffer {} exceeded hard cap {}",
+                framer.buffered_len(),
+                RSP_MAX_FRAME_BUFFER_SIZE
+            );
+            while let Some(ev) = framer.next_event() {
+                assert_eq!(ev, RspFrameEvent::PacketTooLarge);
+                oversized_count += 1;
+            }
+        }
+        assert_eq!(oversized_count, 1);
+
+        // Terminate the dropped oversized frame with `#00`, immediately followed by valid `$g#67`.
+        let valid_g = frame_packet("g");
+        let mut tail = b"#00".to_vec();
+        tail.extend_from_slice(valid_g.as_bytes());
+        framer.push(&tail);
+        assert_eq!(framer.next_event(), Some(RspFrameEvent::Packet(b"g".to_vec())));
+        assert_eq!(framer.next_event(), None);
+
+        // 2. Single-shot push of oversized incomplete frame resynced via `$` (no `#`) before `$bs`.
+        let mut burst = vec![b'$'];
+        burst.resize(RSP_MAX_FRAME_BUFFER_SIZE + 8192, b'b');
+        burst.extend_from_slice(frame_packet("bs").as_bytes());
+        framer.push(&burst);
+        assert!(framer.buffered_len() <= RSP_MAX_FRAME_BUFFER_SIZE);
+        assert_eq!(framer.next_event(), Some(RspFrameEvent::PacketTooLarge));
+        assert_eq!(framer.next_event(), Some(RspFrameEvent::Packet(b"bs".to_vec())));
+        assert_eq!(framer.next_event(), None);
+
+        // 3. Exact boundary where `#` lands at `RSP_MAX_FRAME_BUFFER_SIZE - 2` (so `#xx` would
+        //    push frame length to `cap + 1`) split across two pushes without draining in between.
+        let mut edge = vec![b'$'];
+        edge.resize(RSP_MAX_FRAME_BUFFER_SIZE - 2, b'c');
+        edge.push(b'#');
+        framer.push(&edge);
+        let mut edge_tail = b"00".to_vec();
+        edge_tail.extend_from_slice(frame_packet("bc").as_bytes());
+        framer.push(&edge_tail);
+        assert!(framer.buffered_len() <= RSP_MAX_FRAME_BUFFER_SIZE);
+        assert_eq!(framer.next_event(), Some(RspFrameEvent::PacketTooLarge));
+        assert_eq!(framer.next_event(), Some(RspFrameEvent::Packet(b"bc".to_vec())));
+        assert_eq!(framer.next_event(), None);
+
+        // 4. Unframed stray garbage flood allocates zero bytes in the framer buffer.
+        let garbage = vec![b'X'; 65_536];
+        framer.push(&garbage);
+        assert_eq!(framer.buffered_len(), 0);
+        assert_eq!(framer.next_event(), None);
+    }
+
+    #[test]
+    fn framer_resyncs_on_intervening_dollar_and_drains_stray_garbage() {
+        let mut framer = RspFramer::new();
+
+        // Stray prefix + truncated `$` packets followed by a valid `$g#67`.
+        let mut stream = b"noise_prefix$trunc1$trunc2".to_vec();
+        stream.extend_from_slice(frame_packet("g").as_bytes());
+        framer.push(&stream);
+        assert_eq!(framer.next_event(), Some(RspFrameEvent::Packet(b"g".to_vec())));
+        assert_eq!(framer.next_event(), None);
+
+        // Truncated checksums interrupted by `$` must preserve the newer valid packet.
+        let mut truncated_csum = b"$bad#1".to_vec();
+        truncated_csum.extend_from_slice(frame_packet("bs").as_bytes());
+        truncated_csum.extend_from_slice(b"$bad2#");
+        truncated_csum.extend_from_slice(frame_packet("bc").as_bytes());
+        framer.push(&truncated_csum);
+
+        assert!(matches!(
+            framer.next_event(),
+            Some(RspFrameEvent::BadChecksum { expected: 0, .. })
+        ));
+        assert_eq!(framer.next_event(), Some(RspFrameEvent::Packet(b"bs".to_vec())));
+        assert!(matches!(
+            framer.next_event(),
+            Some(RspFrameEvent::BadChecksum { expected: 0, .. })
+        ));
+        assert_eq!(framer.next_event(), Some(RspFrameEvent::Packet(b"bc".to_vec())));
+        assert_eq!(framer.next_event(), None);
+
+        // Large stray garbage block followed by valid packet drains in O(N).
+        let mut noisy = vec![b'!'; 16_384];
+        noisy.extend_from_slice(frame_packet("?").as_bytes());
+        framer.push(&noisy);
+        assert_eq!(framer.next_event(), Some(RspFrameEvent::Packet(b"?".to_vec())));
+        assert_eq!(framer.next_event(), None);
+    }
+
+    #[test]
+    fn push_partial_preserves_near_cap_checksum_completion_and_pipelined_packets() {
+        let mut framer = RspFramer::new();
+        // Exact maximum-size valid packet: `$` + (cap - 4) payload bytes + `#` + 2-byte checksum.
+        let payload = vec![b'a'; RSP_MAX_FRAME_BUFFER_SIZE - 4];
+        let full_pkt = frame_packet_bytes(&payload);
+        assert_eq!(full_pkt.len(), RSP_MAX_FRAME_BUFFER_SIZE);
+
+        // 1. Split right after `#` (leaving avail == 2), then deliver checksum + pipelined `$g#67`.
+        let split_at = full_pkt.len() - 2;
+        assert_eq!(framer.push_partial(&full_pkt[..split_at]), split_at);
+        assert_eq!(framer.next_event(), None);
+
+        let mut chunk2 = full_pkt[split_at..].to_vec();
+        chunk2.extend_from_slice(frame_packet("g").as_bytes());
+        let mut rem = chunk2.as_slice();
+        let mut events = Vec::new();
+        while !rem.is_empty() {
+            let n = framer.push_partial(rem);
+            assert!(n > 0, "push_partial must make forward progress");
+            rem = &rem[n..];
+            while let Some(ev) = framer.next_event() {
+                events.push(ev);
+            }
+        }
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0], RspFrameEvent::Packet(payload.clone()));
+        assert_eq!(events[1], RspFrameEvent::Packet(b"g".to_vec()));
+
+        // 2. Split mid-payload before `#`, then finish Packet 1 + pipeline Packet 2 in one chunk.
+        let mid = full_pkt.len() - 12;
+        assert_eq!(framer.push_partial(&full_pkt[..mid]), mid);
+        assert_eq!(framer.next_event(), None);
+        let mut tail = full_pkt[mid..].to_vec();
+        tail.extend_from_slice(frame_packet("qC").as_bytes());
+        let mut rem2 = tail.as_slice();
+        let mut events2 = Vec::new();
+        while !rem2.is_empty() {
+            let n = framer.push_partial(rem2);
+            assert!(n > 0);
+            rem2 = &rem2[n..];
+            while let Some(ev) = framer.next_event() {
+                events2.push(ev);
+            }
+        }
+        assert_eq!(events2.len(), 2);
+        assert_eq!(events2[0], RspFrameEvent::Packet(payload));
+        assert_eq!(events2[1], RspFrameEvent::Packet(b"qC".to_vec()));
+
+        // 3. Interrupting `$` right after `#` at near-cap boundary emits BadChecksum and resyncs.
+        assert_eq!(framer.push_partial(&full_pkt[..split_at]), split_at);
+        let resync = frame_packet("bs");
+        let mut rem3 = resync.as_bytes();
+        let mut events3 = Vec::new();
+        while !rem3.is_empty() {
+            let n = framer.push_partial(rem3);
+            assert!(n > 0);
+            rem3 = &rem3[n..];
+            while let Some(ev) = framer.next_event() {
+                events3.push(ev);
+            }
+        }
+        assert_eq!(events3.len(), 2);
+        assert!(matches!(
+            events3[0],
+            RspFrameEvent::BadChecksum { expected: 0, .. }
+        ));
+        assert_eq!(events3[1], RspFrameEvent::Packet(b"bs".to_vec()));
     }
 }

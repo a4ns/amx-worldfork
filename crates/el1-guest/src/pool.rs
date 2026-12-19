@@ -31,7 +31,7 @@ use core::sync::atomic::{Ordering, fence};
 use std::fs::OpenOptions;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -1858,14 +1858,21 @@ struct LaneState {
 }
 
 struct WorkerLane {
+    caller_mu: Mutex<()>,
     state: Mutex<LaneState>,
     wake_worker: Condvar,
     wake_coord: Condvar,
 }
 
+struct LaneCallerGuard<'a> {
+    lane: &'a WorkerLane,
+    _caller_lock: MutexGuard<'a, ()>,
+}
+
 impl WorkerLane {
     fn new() -> Self {
         Self {
+            caller_mu: Mutex::new(()),
             state: Mutex::new(LaneState {
                 job: None,
                 reply: None,
@@ -1876,15 +1883,41 @@ impl WorkerLane {
         }
     }
 
-    fn submit(&self, job: WorkerJob) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.reply = None;
-        guard.job = Some(job);
-        self.wake_worker.notify_one();
+    fn acquire_caller(&self) -> LaneCallerGuard<'_> {
+        let caller_lock = self.caller_mu.lock().unwrap_or_else(|e| e.into_inner());
+        LaneCallerGuard {
+            lane: self,
+            _caller_lock: caller_lock,
+        }
     }
 
-    fn wait_reply(&self, cell_id: usize) -> Result<WorkerReply, PoolError> {
+    fn signal_shutdown(&self) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.shutdown = true;
+        self.wake_worker.notify_all();
+        self.wake_coord.notify_all();
+    }
+}
+
+impl LaneCallerGuard<'_> {
+    fn submit(&mut self, job: WorkerJob) {
+        let mut guard = self.lane.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.shutdown {
+            guard.job = None;
+            guard.reply = None;
+            return;
+        }
+        debug_assert!(
+            guard.job.is_none(),
+            "caller serialization invariant violated: pending job still present"
+        );
+        guard.reply = None;
+        guard.job = Some(job);
+        self.lane.wake_worker.notify_one();
+    }
+
+    fn wait_reply(&mut self, cell_id: usize) -> Result<WorkerReply, PoolError> {
+        let mut guard = self.lane.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(res) = guard.reply.take() {
                 return res;
@@ -1892,14 +1925,26 @@ impl WorkerLane {
             if guard.shutdown {
                 return Err(PoolError::WorkerDisconnected { cell_id });
             }
-            guard = self.wake_coord.wait(guard).unwrap_or_else(|e| e.into_inner());
+            guard = self
+                .lane
+                .wake_coord
+                .wait(guard)
+                .unwrap_or_else(|e| e.into_inner());
         }
     }
+}
 
-    fn signal_shutdown(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+/// Ensures any normal exit or unexpected panic inside `worker_loop` marks the lane
+/// shut down and wakes all blocked callers with [`PoolError::WorkerDisconnected`].
+struct WorkerExitGuard<'a> {
+    lane: &'a WorkerLane,
+}
+
+impl Drop for WorkerExitGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.lane.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.shutdown = true;
-        self.wake_worker.notify_one();
+        self.lane.wake_coord.notify_all();
     }
 }
 
@@ -1909,6 +1954,7 @@ fn worker_loop(
     tree: Arc<RwLock<SnapshotTree>>,
     lane: Arc<WorkerLane>,
 ) {
+    let _exit_guard = WorkerExitGuard { lane: &lane };
     let pinned_cpu = target_cpu.and_then(try_pin_current_thread);
     loop {
         let job = {
@@ -2108,6 +2154,19 @@ impl CowForkPool {
         self.vcpu_snapshots.len()
     }
 
+    /// Cumulative delta page bytes currently retained in the pool's [`SnapshotTree`].
+    #[must_use]
+    pub fn snapshot_delta_bytes(&self) -> usize {
+        let guard = self.tree.read().unwrap_or_else(|e| e.into_inner());
+        guard.total_delta_bytes()
+    }
+
+    /// Configures node-count and cumulative delta-byte caps on the pool's [`SnapshotTree`].
+    pub fn set_snapshot_limits(&mut self, max_nodes: usize, max_total_delta_bytes: usize) {
+        let mut guard = self.tree.write().unwrap_or_else(|e| e.into_inner());
+        guard.set_limits(max_nodes, max_total_delta_bytes);
+    }
+
     /// Returns the architectural [`VcpuSnapshot`] stored for `id`.
     pub fn snapshot_vcpu(&self, id: SnapshotId) -> Result<VcpuSnapshot, PoolError> {
         self.vcpu_snapshots
@@ -2144,18 +2203,24 @@ impl CowForkPool {
 
     fn dispatch_one(&self, cell_id: usize, job: WorkerJob) -> Result<WorkerReply, PoolError> {
         Self::validate_cell_id(cell_id)?;
-        self.lanes[cell_id].submit(job);
-        self.lanes[cell_id].wait_reply(cell_id)
+        let mut guard = self.lanes[cell_id].acquire_caller();
+        guard.submit(job);
+        guard.wait_reply(cell_id)
     }
 
     fn dispatch_all(&self, jobs: [WorkerJob; POOL_WAYS]) -> Result<[WorkerReply; POOL_WAYS], PoolError> {
-        for (lane, job) in self.lanes.iter().zip(jobs) {
-            lane.submit(job);
+        // Acquire per-lane caller locks in strictly ascending `cell_id` order (`0..POOL_WAYS`)
+        // across the entire submit + wait_reply cycle to serialize concurrent `&self` callers
+        // without lock-order inversion while keeping all 4 workers running in parallel.
+        let mut guards: [LaneCallerGuard<'_>; POOL_WAYS] =
+            core::array::from_fn(|cell_id| self.lanes[cell_id].acquire_caller());
+        for (guard, job) in guards.iter_mut().zip(jobs) {
+            guard.submit(job);
         }
         let mut results: Vec<WorkerReply> = Vec::with_capacity(POOL_WAYS);
         let mut first_err: Option<PoolError> = None;
-        for (cell_id, lane) in self.lanes.iter().enumerate() {
-            match lane.wait_reply(cell_id) {
+        for (cell_id, guard) in guards.iter_mut().enumerate() {
+            match guard.wait_reply(cell_id) {
                 Ok(reply) => results.push(reply),
                 Err(err) if first_err.is_none() => first_err = Some(err),
                 Err(_) => {}
@@ -3283,5 +3348,200 @@ mod tests {
             pool.snapshot_vcpu(SnapshotId(999)),
             Err(PoolError::Snapshot(SnapshotError::InvalidSnapshot(SnapshotId(999))))
         ));
+    }
+
+    #[test]
+    fn worker_lane_concurrent_callers_serialize_without_cross_delivery_or_deadlock() {
+        let lanes: [Arc<WorkerLane>; POOL_WAYS] =
+            core::array::from_fn(|_| Arc::new(WorkerLane::new()));
+        let mut workers = Vec::with_capacity(POOL_WAYS);
+
+        for (cell_id, lane_ref) in lanes.iter().enumerate() {
+            let lane = Arc::clone(lane_ref);
+            workers.push(thread::spawn(move || {
+                let _exit_guard = WorkerExitGuard { lane: &lane };
+                loop {
+                    let job = {
+                        let mut guard = lane.state.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.job.is_none() && !guard.shutdown {
+                            guard = lane
+                                .wake_worker
+                                .wait(guard)
+                                .unwrap_or_else(|e| e.into_inner());
+                        }
+                        if guard.shutdown {
+                            return;
+                        }
+                        guard.job.take()
+                    };
+                    let Some(job) = job else {
+                        continue;
+                    };
+                    let reply = match job {
+                        WorkerJob::ReadCowBytes { offset, len } => Ok(WorkerReply::Bytes(vec![
+                            cell_id as u8,
+                            (offset & 0xff) as u8,
+                            ((offset >> 8) & 0xff) as u8,
+                            (len & 0xff) as u8,
+                        ])),
+                        WorkerJob::Audit => Ok(WorkerReply::Bytes(vec![0xAA, cell_id as u8])),
+                        _ => Err(PoolError::InvalidCellId { cell_id }),
+                    };
+                    let mut guard = lane.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.reply = Some(reply);
+                    lane.wake_coord.notify_one();
+                }
+            }));
+        }
+
+        // Mix single-lane concurrent callers and 4-lane ascending-lock-order callers simultaneously.
+        thread::scope(|s| {
+            for tid in 0..8usize {
+                let lanes_ref = &lanes;
+                s.spawn(move || {
+                    for iter in 0..100usize {
+                        if tid < 4 {
+                            // Single-lane caller colliding with peers on the same cell_id.
+                            let cell_id = (tid + iter) % POOL_WAYS;
+                            let offset = (tid << 8) | iter;
+                            let len = tid + 1;
+                            let mut g = lanes_ref[cell_id].acquire_caller();
+                            g.submit(WorkerJob::ReadCowBytes { offset, len });
+                            match g.wait_reply(cell_id).expect("single-lane reply") {
+                                WorkerReply::Bytes(b) => assert_eq!(
+                                    b,
+                                    vec![
+                                        cell_id as u8,
+                                        (offset & 0xff) as u8,
+                                        ((offset >> 8) & 0xff) as u8,
+                                        (len & 0xff) as u8,
+                                    ]
+                                ),
+                                _ => panic!("unexpected reply variant"),
+                            }
+                        } else {
+                            // Multi-lane caller acquiring lanes 0..POOL_WAYS in ascending order.
+                            let mut guards: [LaneCallerGuard<'_>; POOL_WAYS] =
+                                core::array::from_fn(|c| lanes_ref[c].acquire_caller());
+                            for g in &mut guards {
+                                g.submit(WorkerJob::Audit);
+                            }
+                            for (c, g) in guards.iter_mut().enumerate() {
+                                match g.wait_reply(c).expect("multi-lane reply") {
+                                    WorkerReply::Bytes(b) => assert_eq!(b, vec![0xAA, c as u8]),
+                                    _ => panic!("unexpected multi-lane reply variant"),
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        for lane in &lanes {
+            lane.signal_shutdown();
+        }
+        for h in workers {
+            h.join().expect("mock worker");
+        }
+    }
+
+    #[test]
+    fn worker_exit_guard_wakes_blocked_caller_on_worker_panic() {
+        let lane = Arc::new(WorkerLane::new());
+        let lane_w = Arc::clone(&lane);
+
+        let worker = thread::spawn(move || {
+            let _exit_guard = WorkerExitGuard { lane: &lane_w };
+            let job = {
+                let mut guard = lane_w.state.lock().unwrap_or_else(|e| e.into_inner());
+                while guard.job.is_none() && !guard.shutdown {
+                    guard = lane_w
+                        .wake_worker
+                        .wait(guard)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                guard.job.take()
+            };
+            assert!(job.is_some());
+            // Give caller time to block in `wait_reply`, then panic without writing a reply.
+            thread::sleep(std::time::Duration::from_millis(15));
+            panic!("simulated worker panic");
+        });
+
+        {
+            let mut g = lane.acquire_caller();
+            g.submit(WorkerJob::Audit);
+            let err = g
+                .wait_reply(2)
+                .err()
+                .expect("worker panic must wake caller with WorkerDisconnected");
+            assert!(matches!(err, PoolError::WorkerDisconnected { cell_id: 2 }));
+        }
+        assert!(worker.join().is_err(), "worker thread must have panicked");
+
+        // Subsequent calls on the dead lane must also fail immediately without hanging.
+        let mut g2 = lane.acquire_caller();
+        g2.submit(WorkerJob::Audit);
+        let err2 = g2
+            .wait_reply(2)
+            .err()
+            .expect("dead lane must immediately return WorkerDisconnected");
+        assert!(matches!(err2, PoolError::WorkerDisconnected { cell_id: 2 }));
+    }
+
+    #[test]
+    fn live_kvm_4way_concurrent_shared_ref_readers_and_audit() {
+        let weight_magic: u64 = 0x51A7_1234_ABCD_EF00;
+        let mut weights = vec![0x44u8; PAGE_SIZE];
+        weights[..8].copy_from_slice(&weight_magic.to_le_bytes());
+
+        let mut pool = match CowForkPool::with_hive_payload(32, &weights) {
+            Ok(p) => p,
+            Err(PoolError::KvmUnavailable(err)) => {
+                eprintln!("[cow-pool] skipping concurrent &self KVM test (/dev/kvm unavailable: {err})");
+                return;
+            }
+            Err(err) => panic!("CowForkPool::with_hive_payload failed: {err}"),
+        };
+
+        let dirty_counts = [1usize, 2, 3, 4];
+        let patches: [BranchPatch; POOL_WAYS] =
+            core::array::from_fn(|i| BranchPatch::hive(i as u64, dirty_counts[i]));
+        let _ = pool
+            .fork_and_run_4way(pool.root_snapshot(), patches)
+            .expect("seed divergent cells");
+
+        // Share `&CowForkPool` across 6 concurrent threads invoking `&self` methods simultaneously.
+        let pool_ref: &CowForkPool = &pool;
+        thread::scope(|s| {
+            for tid in 0..6usize {
+                s.spawn(move || {
+                    for iter in 0..20usize {
+                        if tid < 4 {
+                            let cell_id = (tid + iter) % POOL_WAYS;
+                            let expected_tag = expected_hive_tag(weight_magic, cell_id as u64);
+                            let bytes = pool_ref
+                                .read_cell_cow_bytes(cell_id, 0, 8)
+                                .expect("concurrent read_cell_cow_bytes");
+                            assert_eq!(read_u64_le_slice(&bytes), expected_tag);
+                            let bm = pool_ref
+                                .cell_dirty_bitmap(cell_id)
+                                .expect("concurrent cell_dirty_bitmap");
+                            assert_eq!(bm.count_dirty(), dirty_counts[cell_id]);
+                            let vcpu = pool_ref
+                                .cell_vcpu_snapshot(cell_id)
+                                .expect("concurrent cell_vcpu_snapshot");
+                            assert_eq!(vcpu.pstate & 0x3ff, PSTATE_EL1H_DAIF);
+                        } else {
+                            let audit = pool_ref.audit().expect("concurrent audit");
+                            assert!(audit.shared_readonly_zero_copy);
+                            assert!(audit.distinct_cow_arenas);
+                            assert_eq!(audit.readonly_duplicated_bytes, 0);
+                        }
+                    }
+                });
+            }
+        });
     }
 }

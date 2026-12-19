@@ -13,8 +13,8 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use cow_fork::{MAX_COW_PAGES, PAGE_SIZE};
@@ -32,6 +32,7 @@ use worldforkd::amx_torture::{
 };
 use worldforkd::ctl_server::{
     CtlServerConfig, CtlTcpServer, CtlUnixServer, DEFAULT_SLAB_MAGIC, WorldForkController,
+    default_ctl_unix_path,
 };
 use worldforkd::gdb_server::{
     GdbBackend, GdbServerConfig, GdbTcpServer, GdbUnixServer, GuestProgram,
@@ -41,6 +42,24 @@ use worldforkd::gpu_audit::{HostAgxSysfsSnapshot, ProcessGpuAudit};
 
 const SIGINT: c_int = 2;
 const SIGTERM: c_int = 15;
+#[cfg(test)]
+const SA_RESTART: c_int = 0x1000_0000;
+
+/// Linux glibc `struct sigaction` ABI layout (`<bits/sigaction.h>`, 64-bit).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SigAction {
+    sa_handler: usize,
+    sa_mask: [c_ulong; 16],
+    sa_flags: c_int,
+    sa_restorer: usize,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<SigAction>() == 152);
+    assert!(core::mem::offset_of!(SigAction, sa_flags) == 136);
+    assert!(core::mem::offset_of!(SigAction, sa_restorer) == 144);
+};
 
 static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
 
@@ -49,16 +68,23 @@ extern "C" fn on_term_signal(_sig: c_int) {
 }
 
 unsafe extern "C" {
-    fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
+    fn sigaction(sig: c_int, act: *const SigAction, oldact: *mut SigAction) -> c_int;
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
 }
 
 fn install_signal_handlers() {
     SIGNAL_STOP.store(false, Ordering::Relaxed);
-    // SAFETY: `on_term_signal` performs only an async-signal-safe atomic store.
+    let act = SigAction {
+        sa_handler: (on_term_signal as extern "C" fn(c_int)) as usize,
+        sa_mask: [0; 16],
+        sa_flags: 0, // Explicitly omit SA_RESTART so blocking syscalls return EINTR.
+        sa_restorer: 0,
+    };
+    // SAFETY: `on_term_signal` performs only an async-signal-safe atomic store, and
+    // `SigAction` matches glibc's `struct sigaction` layout (`152 B`).
     unsafe {
-        let _ = signal(SIGINT, on_term_signal);
-        let _ = signal(SIGTERM, on_term_signal);
+        let _ = sigaction(SIGINT, &raw const act, core::ptr::null_mut());
+        let _ = sigaction(SIGTERM, &raw const act, core::ptr::null_mut());
     }
 }
 
@@ -98,6 +124,7 @@ fn print_usage() {
            --ctl-tcp HOST:PORT     Loopback TCP 4-way KVM CoW control listener\n\
            --gdb-tcp HOST:PORT     Live GDB RSP TCP listener (wired to worldfork-ttd)\n\
            --gdb-unix PATH         Live GDB RSP AF_UNIX (0600) listener\n\
+           --allow-non-loopback    Explicitly allow non-loopback TCP bind addresses\n\
            --ram-pages N           CoW RAM per KVM cell in 16 KiB pages (default: 64)\n\
            --affinity e|p|unpinned CPU cluster pinning for 4-way pool (default: e)\n\
            --gdb-program demo|amx  Built-in EL1 program for GDB sessions (default: demo)\n\
@@ -108,6 +135,7 @@ fn print_usage() {
          GDB OPTIONS:\n\
            --tcp HOST:PORT         TCP bind address (default: 127.0.0.1:1234 if no --unix)\n\
            --unix PATH             AF_UNIX (0600) socket path\n\
+           --allow-non-loopback    Explicitly allow non-loopback TCP bind addresses\n\
            --ram-pages N           Guest CoW RAM in 16 KiB pages (default: 16)\n\
            --program demo|amx      Built-in EL1 workload (default: demo)\n\
            --program-bin PATH      Raw AArch64 flat binary loaded at 0x40000000\n\
@@ -140,6 +168,7 @@ enum CliAction {
         tcp: Option<String>,
         unix: Option<PathBuf>,
         config: GdbServerConfig,
+        allow_non_loopback: bool,
     },
     Serve {
         ctl_unix: Option<PathBuf>,
@@ -148,6 +177,7 @@ enum CliAction {
         gdb_unix: Option<PathBuf>,
         ctl_config: CtlServerConfig,
         gdb_config: GdbServerConfig,
+        allow_non_loopback: bool,
     },
 }
 
@@ -277,11 +307,13 @@ fn parse_cli(args: &[String]) -> Result<CliAction, String> {
             let mut tcp: Option<String> = None;
             let mut unix: Option<PathBuf> = None;
             let mut cfg = GdbServerConfig::default();
+            let mut allow_non_loopback = false;
             let mut i = 1usize;
             while i < args.len() {
                 match args[i].as_str() {
                     "--tcp" => tcp = Some(next_arg(args, &mut i, "--tcp")?),
                     "--unix" => unix = Some(PathBuf::from(next_arg(args, &mut i, "--unix")?)),
+                    "--allow-non-loopback" => allow_non_loopback = true,
                     "--ram-pages" => {
                         let v = next_arg(args, &mut i, "--ram-pages")?;
                         cfg.ram_pages = v
@@ -310,6 +342,7 @@ fn parse_cli(args: &[String]) -> Result<CliAction, String> {
                 tcp,
                 unix,
                 config: cfg,
+                allow_non_loopback,
             })
         }
         "serve" => {
@@ -319,6 +352,7 @@ fn parse_cli(args: &[String]) -> Result<CliAction, String> {
             let mut gdb_unix: Option<PathBuf> = None;
             let mut ctl_config = CtlServerConfig::default();
             let mut gdb_config = GdbServerConfig::default();
+            let mut allow_non_loopback = false;
             let mut i = 1usize;
             while i < args.len() {
                 match args[i].as_str() {
@@ -330,6 +364,7 @@ fn parse_cli(args: &[String]) -> Result<CliAction, String> {
                     "--gdb-unix" => {
                         gdb_unix = Some(PathBuf::from(next_arg(args, &mut i, "--gdb-unix")?))
                     }
+                    "--allow-non-loopback" => allow_non_loopback = true,
                     "--ram-pages" => {
                         let v = next_arg(args, &mut i, "--ram-pages")?;
                         let pages = v
@@ -361,7 +396,7 @@ fn parse_cli(args: &[String]) -> Result<CliAction, String> {
                 i += 1;
             }
             if ctl_unix.is_none() && ctl_tcp.is_none() && gdb_tcp.is_none() && gdb_unix.is_none() {
-                ctl_unix = Some(PathBuf::from("/tmp/worldforkd-ctl.sock"));
+                ctl_unix = Some(default_ctl_unix_path());
                 gdb_tcp = Some("127.0.0.1:1234".to_string());
             }
             Ok(CliAction::Serve {
@@ -371,6 +406,7 @@ fn parse_cli(args: &[String]) -> Result<CliAction, String> {
                 gdb_unix,
                 ctl_config,
                 gdb_config,
+                allow_non_loopback,
             })
         }
         other => Err(format!("unknown subcommand '{other}' (try --help)")),
@@ -650,24 +686,47 @@ fn spawn_signal_forwarder(shutdown: Arc<AtomicBool>) {
         });
 }
 
-fn cmd_gdb(tcp: Option<String>, unix: Option<PathBuf>, config: GdbServerConfig) -> ExitCode {
+fn cmd_gdb(
+    tcp: Option<String>,
+    unix: Option<PathBuf>,
+    config: GdbServerConfig,
+    allow_non_loopback: bool,
+) -> ExitCode {
     if let Err(err) = config.validate() {
         eprintln!("worldforkd gdb: {err}");
         return ExitCode::FAILURE;
     }
+
+    let tcp_srv = match tcp {
+        Some(addr) => match GdbTcpServer::bind_with_policy(&addr, allow_non_loopback) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!("worldforkd gdb: failed to bind TCP {addr}: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    let unix_srv = match unix {
+        Some(path) => match GdbUnixServer::bind(&path) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!(
+                    "worldforkd gdb: failed to bind unix {}: {err}",
+                    path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
     install_signal_handlers();
     let shutdown = Arc::new(AtomicBool::new(false));
     spawn_signal_forwarder(Arc::clone(&shutdown));
 
     let mut handles = Vec::new();
-    if let Some(addr) = tcp {
-        let srv = match GdbTcpServer::bind(&addr) {
-            Ok(s) => s,
-            Err(err) => {
-                eprintln!("worldforkd gdb: failed to bind TCP {addr}: {err}");
-                return ExitCode::FAILURE;
-            }
-        };
+    if let Some(srv) = tcp_srv {
         println!(
             "worldforkd gdb: listening tcp://{} backend={} ram_pages={}",
             srv.local_addr(),
@@ -680,14 +739,7 @@ fn cmd_gdb(tcp: Option<String>, unix: Option<PathBuf>, config: GdbServerConfig) 
             srv.run(&cfg, &sd).map_err(|e| e.to_string())
         }));
     }
-    if let Some(path) = unix {
-        let srv = match GdbUnixServer::bind(&path) {
-            Ok(s) => s,
-            Err(err) => {
-                eprintln!("worldforkd gdb: failed to bind unix {}: {err}", path.display());
-                return ExitCode::FAILURE;
-            }
-        };
+    if let Some(srv) = unix_srv {
         println!(
             "worldforkd gdb: listening unix://{} (0600) backend={} ram_pages={}",
             srv.path().display(),
@@ -738,32 +790,90 @@ fn cmd_serve(
     gdb_unix: Option<PathBuf>,
     ctl_config: CtlServerConfig,
     gdb_config: GdbServerConfig,
+    allow_non_loopback: bool,
 ) -> ExitCode {
     if let Err(err) = gdb_config.validate() {
         eprintln!("worldforkd serve: {err}");
         return ExitCode::FAILURE;
     }
+
+    // Bind all listeners and initialize at most ONE shared 4-way KVM WorldForkController
+    // before spawning any worker threads (prevents split-brain dual pools & leaked threads).
+    let ctl_unix_srv = match ctl_unix {
+        Some(path) => match CtlUnixServer::bind(&path) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!(
+                    "worldforkd serve: failed to bind ctl unix {}: {err}",
+                    path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
+    let ctl_tcp_srv = match ctl_tcp {
+        Some(addr) => match CtlTcpServer::bind_with_policy(&addr, allow_non_loopback) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!("worldforkd serve: failed to bind ctl tcp {addr}: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
+    let gdb_tcp_srv = match gdb_tcp {
+        Some(addr) => match GdbTcpServer::bind_with_policy(&addr, allow_non_loopback) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!("worldforkd serve: failed to bind gdb tcp {addr}: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
+    let gdb_unix_srv = match gdb_unix {
+        Some(path) => match GdbUnixServer::bind(&path) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!(
+                    "worldforkd serve: failed to bind gdb unix {}: {err}",
+                    path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
+    let shared_controller: Option<Arc<Mutex<WorldForkController>>> =
+        if ctl_unix_srv.is_some() || ctl_tcp_srv.is_some() {
+            match WorldForkController::new(ctl_config) {
+                Ok(c) => Some(Arc::new(Mutex::new(c))),
+                Err(err) => {
+                    eprintln!("worldforkd serve: failed to initialize 4-way KVM pool: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            None
+        };
+
     install_signal_handlers();
     let shutdown = Arc::new(AtomicBool::new(false));
     spawn_signal_forwarder(Arc::clone(&shutdown));
 
     let mut handles: Vec<thread::JoinHandle<Result<String, String>>> = Vec::new();
 
-    if let Some(path) = ctl_unix {
-        let mut controller = match WorldForkController::new(ctl_config) {
-            Ok(c) => c,
-            Err(err) => {
-                eprintln!("worldforkd serve: failed to initialize 4-way KVM pool: {err}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let srv = match CtlUnixServer::bind(&path) {
-            Ok(s) => s,
-            Err(err) => {
-                eprintln!("worldforkd serve: failed to bind ctl unix {}: {err}", path.display());
-                return ExitCode::FAILURE;
-            }
-        };
+    if let Some(srv) = ctl_unix_srv {
+        let ctrl = Arc::clone(
+            shared_controller
+                .as_ref()
+                .expect("shared controller initialized for ctl_unix"),
+        );
         println!(
             "worldforkd serve: 4-way KVM CoW control listening unix://{} (0600) ram_pages={}",
             srv.path().display(),
@@ -773,27 +883,21 @@ fn cmd_serve(
         let max_conn = ctl_config.max_connections;
         handles.push(thread::spawn(move || {
             let n = srv
-                .run(&mut controller, max_conn, &sd)
+                .run_shared(&ctrl, max_conn, &sd)
                 .map_err(|e| e.to_string())?;
-            Ok(format!("ctl-unix served {n} connection(s)"))
+            Ok(format!(
+                "ctl-unix served {n} connection(s), {} failed",
+                srv.failed_clients()
+            ))
         }));
     }
 
-    if let Some(addr) = ctl_tcp {
-        let mut controller = match WorldForkController::new(ctl_config) {
-            Ok(c) => c,
-            Err(err) => {
-                eprintln!("worldforkd serve: failed to initialize TCP 4-way KVM pool: {err}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let srv = match CtlTcpServer::bind(&addr) {
-            Ok(s) => s,
-            Err(err) => {
-                eprintln!("worldforkd serve: failed to bind ctl tcp {addr}: {err}");
-                return ExitCode::FAILURE;
-            }
-        };
+    if let Some(srv) = ctl_tcp_srv {
+        let ctrl = Arc::clone(
+            shared_controller
+                .as_ref()
+                .expect("shared controller initialized for ctl_tcp"),
+        );
         println!(
             "worldforkd serve: 4-way KVM CoW control listening tcp://{} ram_pages={}",
             srv.local_addr(),
@@ -803,20 +907,16 @@ fn cmd_serve(
         let max_conn = ctl_config.max_connections;
         handles.push(thread::spawn(move || {
             let n = srv
-                .run(&mut controller, max_conn, &sd)
+                .run_shared(&ctrl, max_conn, &sd)
                 .map_err(|e| e.to_string())?;
-            Ok(format!("ctl-tcp served {n} connection(s)"))
+            Ok(format!(
+                "ctl-tcp served {n} connection(s), {} failed",
+                srv.failed_clients()
+            ))
         }));
     }
 
-    if let Some(addr) = gdb_tcp {
-        let srv = match GdbTcpServer::bind(&addr) {
-            Ok(s) => s,
-            Err(err) => {
-                eprintln!("worldforkd serve: failed to bind gdb tcp {addr}: {err}");
-                return ExitCode::FAILURE;
-            }
-        };
+    if let Some(srv) = gdb_tcp_srv {
         println!(
             "worldforkd serve: live GDB RSP server listening tcp://{} backend={}",
             srv.local_addr(),
@@ -826,18 +926,15 @@ fn cmd_serve(
         let sd = Arc::clone(&shutdown);
         handles.push(thread::spawn(move || {
             let reps = srv.run(&cfg, &sd).map_err(|e| e.to_string())?;
-            Ok(format!("gdb-tcp served {} session(s)", reps.len()))
+            Ok(format!(
+                "gdb-tcp served {} session(s), {} failed",
+                reps.len(),
+                srv.failed_clients()
+            ))
         }));
     }
 
-    if let Some(path) = gdb_unix {
-        let srv = match GdbUnixServer::bind(&path) {
-            Ok(s) => s,
-            Err(err) => {
-                eprintln!("worldforkd serve: failed to bind gdb unix {}: {err}", path.display());
-                return ExitCode::FAILURE;
-            }
-        };
+    if let Some(srv) = gdb_unix_srv {
         println!(
             "worldforkd serve: live GDB RSP server listening unix://{} (0600) backend={}",
             srv.path().display(),
@@ -847,7 +944,11 @@ fn cmd_serve(
         let sd = Arc::clone(&shutdown);
         handles.push(thread::spawn(move || {
             let reps = srv.run(&cfg, &sd).map_err(|e| e.to_string())?;
-            Ok(format!("gdb-unix served {} session(s)", reps.len()))
+            Ok(format!(
+                "gdb-unix served {} session(s), {} failed",
+                reps.len(),
+                srv.failed_clients()
+            ))
         }));
     }
 
@@ -888,7 +989,12 @@ fn main() -> ExitCode {
             rounds,
             affinity,
         }) => cmd_fork_demo(ram_pages, dirty_pages, rounds, affinity),
-        Ok(CliAction::Gdb { tcp, unix, config }) => cmd_gdb(tcp, unix, config),
+        Ok(CliAction::Gdb {
+            tcp,
+            unix,
+            config,
+            allow_non_loopback,
+        }) => cmd_gdb(tcp, unix, config, allow_non_loopback),
         Ok(CliAction::Serve {
             ctl_unix,
             ctl_tcp,
@@ -896,7 +1002,16 @@ fn main() -> ExitCode {
             gdb_unix,
             ctl_config,
             gdb_config,
-        }) => cmd_serve(ctl_unix, ctl_tcp, gdb_tcp, gdb_unix, ctl_config, gdb_config),
+            allow_non_loopback,
+        }) => cmd_serve(
+            ctl_unix,
+            ctl_tcp,
+            gdb_tcp,
+            gdb_unix,
+            ctl_config,
+            gdb_config,
+            allow_non_loopback,
+        ),
         Err(err) => {
             eprintln!("worldforkd: {err}");
             ExitCode::FAILURE
@@ -941,12 +1056,18 @@ mod tests {
         ]))
         .expect("gdb");
         match gdb {
-            CliAction::Gdb { tcp, unix, config } => {
+            CliAction::Gdb {
+                tcp,
+                unix,
+                config,
+                allow_non_loopback,
+            } => {
                 assert!(tcp.is_none());
                 assert_eq!(unix, Some(PathBuf::from("/tmp/test-gdb.sock")));
                 assert_eq!(config.program, GuestProgram::AmxQuiescent);
                 assert_eq!(config.max_sessions, Some(1));
                 assert_eq!(config.backend, GdbBackend::Kvm);
+                assert!(!allow_non_loopback);
             }
             other => panic!("unexpected action: {other:?}"),
         }
@@ -981,5 +1102,105 @@ mod tests {
 
         assert!(parse_cli(&s(&["unknown-cmd"])).is_err());
         assert!(parse_cli(&s(&["fork-demo", "--dirty-pages", "999"])).is_err());
+    }
+
+    #[test]
+    fn default_serve_uses_private_runtime_dir_and_loopback_policy_flags() {
+        match parse_cli(&s(&["serve"])).expect("default serve") {
+            CliAction::Serve {
+                ctl_unix,
+                gdb_tcp,
+                allow_non_loopback,
+                ..
+            } => {
+                let path = ctl_unix.expect("default ctl_unix");
+                assert_ne!(
+                    path,
+                    PathBuf::from("/tmp/worldforkd-ctl.sock"),
+                    "default ctl socket must not live directly in shared /tmp"
+                );
+                assert_eq!(path, default_ctl_unix_path());
+                assert_eq!(
+                    path.file_name().and_then(|n| n.to_str()),
+                    Some("ctl.sock")
+                );
+                assert_eq!(gdb_tcp, Some("127.0.0.1:1234".to_string()));
+                assert!(!allow_non_loopback);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        match parse_cli(&s(&[
+            "serve",
+            "--ctl-tcp",
+            "0.0.0.0:9000",
+            "--allow-non-loopback",
+        ]))
+        .expect("serve override")
+        {
+            CliAction::Serve {
+                allow_non_loopback, ..
+            } => assert!(allow_non_loopback),
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        match parse_cli(&s(&[
+            "gdb",
+            "--tcp",
+            "0.0.0.0:1234",
+            "--allow-non-loopback",
+        ]))
+        .expect("gdb override")
+        {
+            CliAction::Gdb {
+                allow_non_loopback, ..
+            } => assert!(allow_non_loopback),
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sigaction_installs_sigint_and_sigterm_without_sa_restart() {
+        let zeroed = SigAction {
+            sa_handler: 0,
+            sa_mask: [0; 16],
+            sa_flags: 0,
+            sa_restorer: 0,
+        };
+        let mut old_int = zeroed;
+        let mut old_term = zeroed;
+        let mut cur_int = zeroed;
+        let mut cur_term = zeroed;
+
+        // SAFETY: Querying, installing, and restoring process signal dispositions with
+        // valid glibc `struct sigaction` buffers.
+        let (rc_get_int, rc_get_term, rc_cur_int, rc_cur_term) = unsafe {
+            let r1 = sigaction(SIGINT, core::ptr::null(), &raw mut old_int);
+            let r2 = sigaction(SIGTERM, core::ptr::null(), &raw mut old_term);
+            install_signal_handlers();
+            let r3 = sigaction(SIGINT, core::ptr::null(), &raw mut cur_int);
+            let r4 = sigaction(SIGTERM, core::ptr::null(), &raw mut cur_term);
+            let _ = sigaction(SIGINT, &raw const old_int, core::ptr::null_mut());
+            let _ = sigaction(SIGTERM, &raw const old_term, core::ptr::null_mut());
+            (r1, r2, r3, r4)
+        };
+
+        assert_eq!(rc_get_int, 0);
+        assert_eq!(rc_get_term, 0);
+        assert_eq!(rc_cur_int, 0);
+        assert_eq!(rc_cur_term, 0);
+        let expected_handler = (on_term_signal as extern "C" fn(c_int)) as usize;
+        assert_eq!(cur_int.sa_handler, expected_handler);
+        assert_eq!(cur_term.sa_handler, expected_handler);
+        assert_eq!(
+            cur_int.sa_flags & SA_RESTART,
+            0,
+            "SIGINT must not install SA_RESTART"
+        );
+        assert_eq!(
+            cur_term.sa_flags & SA_RESTART,
+            0,
+            "SIGTERM must not install SA_RESTART"
+        );
     }
 }

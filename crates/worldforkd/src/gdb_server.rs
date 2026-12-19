@@ -3,8 +3,8 @@
 //! Serves genuine GDB/LLDB remote debugging sessions (including `vCont`, `Z0`..`Z4` hardware
 //! watchpoints, `bs` reverse-step, `bc` reverse-continue, `qXfer:features:read:target.xml`,
 //! and `monitor checkpoint|timeline|stats|rewind`) over:
-//! - Loopback TCP (`TcpListener`, `TCP_NODELAY = true`)
-//! - `AF_UNIX` `SOCK_STREAM` (`UnixListener` with strict `0600` permissions & automatic unlink)
+//! - Loopback TCP (`TcpListener`, `TCP_NODELAY = true`, loopback enforced unless overridden)
+//! - `AF_UNIX` `SOCK_STREAM` (`UnixListener`, atomic `0600` via `umask(0o177)`, symlink-safe unlink)
 //!
 //! Targets live Apple Silicon M2 `/dev/kvm` ([`KvmEl1Target`]) by default, with an explicit
 //! deterministic in-process [`SimEl1Target`] fallback (`GdbBackend::Sim`).
@@ -12,15 +12,13 @@
 #![forbid(unsafe_code)]
 
 use core::fmt;
-use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use cow_fork::{IPA_COW_RAM_BASE, MAX_COW_PAGES, PAGE_SIZE};
 use kvm_m2::{AMX_CLR_INSN, SYS_IMP_APL_AMX_STATE_T};
@@ -35,6 +33,16 @@ use worldfork_ttd::{
 };
 
 use crate::gpu_audit::ProcessGpuAudit;
+use crate::sys::{self, TcpBindError};
+
+/// Finite per-socket read/write poll timeout so active GDB sessions observe `shutdown` promptly.
+pub const GDB_IO_POLL_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Maximum idle time allowed for a GDB client waiting on RSP input before closing the session.
+pub const GDB_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Maximum write stall time allowed when flushing RSP replies to a GDB client.
+pub const GDB_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Execution backend selected for live GDB RSP sessions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,6 +247,15 @@ impl From<KvmTargetInitError> for GdbServerError {
     }
 }
 
+impl From<TcpBindError> for GdbServerError {
+    fn from(err: TcpBindError) -> Self {
+        match err {
+            TcpBindError::InvalidConfig(msg) => Self::InvalidConfig(msg),
+            TcpBindError::Io(e) => Self::Io(e),
+        }
+    }
+}
+
 impl fmt::Display for GdbServerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -258,16 +275,39 @@ pub fn serve_gdb_stream<R: Read, W: Write>(
     writer: &mut W,
     config: &GdbServerConfig,
 ) -> Result<GdbSessionReport, GdbServerError> {
+    serve_gdb_stream_with_timeout(reader, writer, config, None)
+}
+
+fn serve_gdb_stream_with_timeout<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    config: &GdbServerConfig,
+    packet_timeout: Option<Duration>,
+) -> Result<GdbSessionReport, GdbServerError> {
     config.validate()?;
     let words = config.program.to_words();
     match config.backend {
         GdbBackend::Kvm => {
             let target = KvmEl1Target::from_program(config.ram_pages, &words)?;
-            run_session_on_target(target, GdbBackend::Kvm, config.ttd_config, reader, writer)
+            run_session_on_target(
+                target,
+                GdbBackend::Kvm,
+                config.ttd_config,
+                reader,
+                writer,
+                packet_timeout,
+            )
         }
         GdbBackend::Sim => {
             let target = SimEl1Target::from_program(config.ram_pages, &words)?;
-            run_session_on_target(target, GdbBackend::Sim, config.ttd_config, reader, writer)
+            run_session_on_target(
+                target,
+                GdbBackend::Sim,
+                config.ttd_config,
+                reader,
+                writer,
+                packet_timeout,
+            )
         }
     }
 }
@@ -278,10 +318,11 @@ fn run_session_on_target<T: TtdTarget, R: Read, W: Write>(
     ttd_config: TtdConfig,
     reader: &mut R,
     writer: &mut W,
+    packet_timeout: Option<Duration>,
 ) -> Result<GdbSessionReport, GdbServerError> {
     let engine = TtdEngine::new(target, ttd_config)?;
     let mut session = GdbRspSession::new(engine);
-    session.serve_stream(reader, writer)?;
+    session.serve_stream_with_timeout(reader, writer, packet_timeout)?;
 
     let final_pc = session
         .engine_mut()
@@ -300,21 +341,214 @@ fn run_session_on_target<T: TtdTarget, R: Read, W: Write>(
     })
 }
 
+struct ShutdownAwareReader<R> {
+    inner: R,
+    shutdown: Arc<AtomicBool>,
+    idle_timeout: Duration,
+}
+
+impl<R: Read> Read for ShutdownAwareReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let deadline = Instant::now() + self.idle_timeout;
+        loop {
+            if self.shutdown.load(Ordering::Relaxed) {
+                return Ok(0);
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "GDB client idle timeout",
+                ));
+            }
+            match self.inner.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(err)
+                    if err.kind() == io::ErrorKind::Interrupted
+                        || matches!(
+                            err.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    if self.shutdown.load(Ordering::Relaxed) {
+                        return Ok(0);
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "GDB client idle timeout",
+                        ));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+struct ShutdownAwareWriter<W> {
+    inner: W,
+    shutdown: Arc<AtomicBool>,
+    write_timeout: Duration,
+}
+
+impl<W: Write> Write for ShutdownAwareWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let deadline = Instant::now() + self.write_timeout;
+        loop {
+            if self.shutdown.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "GDB server shutting down",
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "GDB client write timeout",
+                ));
+            }
+            match self.inner.write(buf) {
+                Ok(n) => return Ok(n),
+                Err(err)
+                    if err.kind() == io::ErrorKind::Interrupted
+                        || matches!(
+                            err.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    if self.shutdown.load(Ordering::Relaxed) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "GDB server shutting down",
+                        ));
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "GDB client write timeout",
+                        ));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn write_all(&mut self, mut buf: &[u8]) -> io::Result<()> {
+        let deadline = Instant::now() + self.write_timeout;
+        while !buf.is_empty() {
+            if self.shutdown.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "GDB server shutting down",
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "GDB client write timeout",
+                ));
+            }
+            match self.inner.write(buf) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write whole GDB RSP reply",
+                    ));
+                }
+                Ok(n) => {
+                    buf = &buf[n..];
+                }
+                Err(err)
+                    if err.kind() == io::ErrorKind::Interrupted
+                        || matches!(
+                            err.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    if self.shutdown.load(Ordering::Relaxed) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "GDB server shutting down",
+                        ));
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "GDB client write timeout",
+                        ));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let deadline = Instant::now() + self.write_timeout;
+        loop {
+            if self.shutdown.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "GDB server shutting down",
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "GDB client flush timeout",
+                ));
+            }
+            match self.inner.flush() {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if err.kind() == io::ErrorKind::Interrupted
+                        || matches!(
+                            err.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    if self.shutdown.load(Ordering::Relaxed) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "GDB server shutting down",
+                        ));
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "GDB client flush timeout",
+                        ));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
 /// Bound live TCP GDB RSP server handle (supports `127.0.0.1:0` ephemeral test binding).
 pub struct GdbTcpServer {
     listener: TcpListener,
     local_addr: SocketAddr,
+    failed_clients: AtomicUsize,
 }
 
 impl GdbTcpServer {
-    /// Binds a TCP GDB RSP listener on `addr` (e.g. `"127.0.0.1:1234"` or `"127.0.0.1:0"`).
+    /// Binds a loopback-only TCP GDB RSP listener on `addr` (e.g. `"127.0.0.1:1234"`).
     pub fn bind(addr: &str) -> Result<Self, GdbServerError> {
-        let listener = TcpListener::bind(addr)?;
-        let local_addr = listener.local_addr()?;
-        listener.set_nonblocking(true)?;
+        Self::bind_with_policy(addr, false)
+    }
+
+    /// Binds a TCP GDB RSP listener on `addr`, enforcing `ip.is_loopback()` unless
+    /// `allow_non_loopback` is explicitly set to `true`.
+    pub fn bind_with_policy(addr: &str, allow_non_loopback: bool) -> Result<Self, GdbServerError> {
+        let (listener, local_addr) = sys::bind_tcp_listener(addr, allow_non_loopback)?;
         Ok(Self {
             listener,
             local_addr,
+            failed_clients: AtomicUsize::new(0),
         })
     }
 
@@ -324,11 +558,28 @@ impl GdbTcpServer {
         self.local_addr
     }
 
+    /// Number of GDB client sessions that failed with an I/O, timeout, or session error while
+    /// this listener stayed alive and continued accepting.
+    #[inline]
+    #[must_use]
+    pub fn failed_clients(&self) -> usize {
+        self.failed_clients.load(Ordering::Relaxed)
+    }
+
     /// Runs the accept loop until `shutdown` is set or `config.max_sessions` sessions finish.
     pub fn run(
         &self,
         config: &GdbServerConfig,
         shutdown: &Arc<AtomicBool>,
+    ) -> Result<Vec<GdbSessionReport>, GdbServerError> {
+        self.run_with_idle_timeout(config, shutdown, GDB_IDLE_TIMEOUT)
+    }
+
+    pub(crate) fn run_with_idle_timeout(
+        &self,
+        config: &GdbServerConfig,
+        shutdown: &Arc<AtomicBool>,
+        idle_timeout: Duration,
     ) -> Result<Vec<GdbSessionReport>, GdbServerError> {
         config.validate()?;
         let mut reports = Vec::new();
@@ -340,11 +591,39 @@ impl GdbTcpServer {
             }
             match self.listener.accept() {
                 Ok((stream, _peer)) => {
-                    let report = serve_tcp_client(stream, config)?;
-                    reports.push(report);
+                    match serve_tcp_client(stream, config, shutdown, idle_timeout) {
+                        Ok(report) => reports.push(report),
+                        Err(GdbServerError::Io(err)) => {
+                            let failed = self.failed_clients.fetch_add(1, Ordering::Relaxed) + 1;
+                            eprintln!(
+                                "worldforkd gdb-tcp: client I/O error (failed_clients={failed}): {err}"
+                            );
+                        }
+                        Err(GdbServerError::Ttd(err)) => {
+                            let failed = self.failed_clients.fetch_add(1, Ordering::Relaxed) + 1;
+                            eprintln!(
+                                "worldforkd gdb-tcp: session error (failed_clients={failed}): {err}"
+                            );
+                        }
+                        Err(fatal) => return Err(fatal),
+                    }
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                    continue;
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    let failed = self.failed_clients.fetch_add(1, Ordering::Relaxed) + 1;
+                    eprintln!(
+                        "worldforkd gdb-tcp: accept peer reset (failed_clients={failed}): {err}"
+                    );
                 }
                 Err(err) => return Err(GdbServerError::Io(err)),
             }
@@ -356,37 +635,44 @@ impl GdbTcpServer {
 fn serve_tcp_client(
     stream: TcpStream,
     config: &GdbServerConfig,
+    shutdown: &Arc<AtomicBool>,
+    idle_timeout: Duration,
 ) -> Result<GdbSessionReport, GdbServerError> {
-    let _ = stream.set_nonblocking(false);
+    stream.set_nonblocking(false)?;
     let _ = stream.set_nodelay(true);
-    let mut writer = stream.try_clone()?;
-    let mut reader = stream;
-    serve_gdb_stream(&mut reader, &mut writer, config)
+    stream.set_read_timeout(Some(GDB_IO_POLL_TIMEOUT))?;
+    stream.set_write_timeout(Some(GDB_IO_POLL_TIMEOUT))?;
+    let raw_writer = stream.try_clone()?;
+    let mut reader = ShutdownAwareReader {
+        inner: stream,
+        shutdown: Arc::clone(shutdown),
+        idle_timeout,
+    };
+    let mut writer = ShutdownAwareWriter {
+        inner: raw_writer,
+        shutdown: Arc::clone(shutdown),
+        write_timeout: GDB_WRITE_TIMEOUT,
+    };
+    serve_gdb_stream_with_timeout(&mut reader, &mut writer, config, Some(idle_timeout))
 }
 
-/// Bound live `AF_UNIX` `SOCK_STREAM` GDB RSP server handle (`0600`, auto-unlinked on `Drop`).
+/// Bound live `AF_UNIX` `SOCK_STREAM` GDB RSP server handle (`0600`, exclusive `flock`,
+/// inode-verified symlink-safe unlink on `Drop`).
 pub struct GdbUnixServer {
-    listener: UnixListener,
+    bound: sys::BoundUnixListener,
     path: PathBuf,
+    failed_clients: AtomicUsize,
 }
 
 impl GdbUnixServer {
-    /// Binds a `0600` `AF_UNIX` GDB RSP listener at `path`, removing any stale socket first.
+    /// Atomically binds a `0600` `AF_UNIX` GDB RSP listener at `path` (under `umask(0o177)`,
+    /// guarded by `<path>.lock` flock and non-blocking `connect()` liveness probe).
     pub fn bind(path: &Path) -> Result<Self, GdbServerError> {
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        let listener = UnixListener::bind(path)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        listener.set_nonblocking(true)?;
+        let bound = sys::bind_unix_listener_0600(path)?;
         Ok(Self {
-            listener,
+            bound,
             path: path.to_path_buf(),
+            failed_clients: AtomicUsize::new(0),
         })
     }
 
@@ -396,11 +682,28 @@ impl GdbUnixServer {
         &self.path
     }
 
+    /// Number of GDB client sessions that failed with an I/O, timeout, or session error while
+    /// this listener stayed alive and continued accepting.
+    #[inline]
+    #[must_use]
+    pub fn failed_clients(&self) -> usize {
+        self.failed_clients.load(Ordering::Relaxed)
+    }
+
     /// Runs the accept loop until `shutdown` is set or `config.max_sessions` sessions finish.
     pub fn run(
         &self,
         config: &GdbServerConfig,
         shutdown: &Arc<AtomicBool>,
+    ) -> Result<Vec<GdbSessionReport>, GdbServerError> {
+        self.run_with_idle_timeout(config, shutdown, GDB_IDLE_TIMEOUT)
+    }
+
+    pub(crate) fn run_with_idle_timeout(
+        &self,
+        config: &GdbServerConfig,
+        shutdown: &Arc<AtomicBool>,
+        idle_timeout: Duration,
     ) -> Result<Vec<GdbSessionReport>, GdbServerError> {
         config.validate()?;
         let mut reports = Vec::new();
@@ -410,13 +713,41 @@ impl GdbUnixServer {
             {
                 break;
             }
-            match self.listener.accept() {
+            match self.bound.listener.accept() {
                 Ok((stream, _peer)) => {
-                    let report = serve_unix_client(stream, config)?;
-                    reports.push(report);
+                    match serve_unix_client(stream, config, shutdown, idle_timeout) {
+                        Ok(report) => reports.push(report),
+                        Err(GdbServerError::Io(err)) => {
+                            let failed = self.failed_clients.fetch_add(1, Ordering::Relaxed) + 1;
+                            eprintln!(
+                                "worldforkd gdb-unix: client I/O error (failed_clients={failed}): {err}"
+                            );
+                        }
+                        Err(GdbServerError::Ttd(err)) => {
+                            let failed = self.failed_clients.fetch_add(1, Ordering::Relaxed) + 1;
+                            eprintln!(
+                                "worldforkd gdb-unix: session error (failed_clients={failed}): {err}"
+                            );
+                        }
+                        Err(fatal) => return Err(fatal),
+                    }
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                    continue;
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    let failed = self.failed_clients.fetch_add(1, Ordering::Relaxed) + 1;
+                    eprintln!(
+                        "worldforkd gdb-unix: accept peer reset (failed_clients={failed}): {err}"
+                    );
                 }
                 Err(err) => return Err(GdbServerError::Io(err)),
             }
@@ -425,25 +756,35 @@ impl GdbUnixServer {
     }
 }
 
-impl Drop for GdbUnixServer {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
 fn serve_unix_client(
     stream: UnixStream,
     config: &GdbServerConfig,
+    shutdown: &Arc<AtomicBool>,
+    idle_timeout: Duration,
 ) -> Result<GdbSessionReport, GdbServerError> {
-    let _ = stream.set_nonblocking(false);
-    let mut writer = stream.try_clone()?;
-    let mut reader = stream;
-    serve_gdb_stream(&mut reader, &mut writer, config)
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(GDB_IO_POLL_TIMEOUT))?;
+    stream.set_write_timeout(Some(GDB_IO_POLL_TIMEOUT))?;
+    let raw_writer = stream.try_clone()?;
+    let mut reader = ShutdownAwareReader {
+        inner: stream,
+        shutdown: Arc::clone(shutdown),
+        idle_timeout,
+    };
+    let mut writer = ShutdownAwareWriter {
+        inner: raw_writer,
+        shutdown: Arc::clone(shutdown),
+        write_timeout: GDB_WRITE_TIMEOUT,
+    };
+    serve_gdb_stream_with_timeout(&mut reader, &mut writer, config, Some(idle_timeout))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::net::Shutdown;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::sync::atomic::AtomicU64;
     use std::thread;
     use worldfork_ttd::rsp::{encode_hex, frame_packet};
@@ -630,5 +971,253 @@ mod tests {
             !sock_path.exists(),
             "GdbUnixServer must unlink AF_UNIX socket on drop"
         );
+    }
+
+    #[test]
+    fn gdb_tcp_enforces_loopback_and_unix_rejects_symlink() {
+        assert!(matches!(
+            GdbTcpServer::bind("0.0.0.0:0"),
+            Err(GdbServerError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            GdbTcpServer::bind("[::]:0"),
+            Err(GdbServerError::InvalidConfig(_))
+        ));
+        let lo = GdbTcpServer::bind("127.0.0.1:0").expect("loopback gdb tcp ok");
+        assert!(lo.local_addr().ip().is_loopback());
+
+        let dir = std::env::temp_dir().join(format!(
+            "wfd-gdb-symlink-{}-{}",
+            std::process::id(),
+            SOCK_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"preserve").expect("write victim");
+        let link = dir.join("gdb.sock");
+        symlink(&victim, &link).expect("symlink");
+
+        assert!(
+            GdbUnixServer::bind(&link).is_err(),
+            "GdbUnixServer::bind must refuse symlink target"
+        );
+        assert_eq!(fs::read(&victim).expect("victim intact"), b"preserve");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gdb_tcp_survives_client_reset_and_idle_timeout_and_keeps_serving() {
+        let server = Arc::new(GdbTcpServer::bind("127.0.0.1:0").expect("bind gdb tcp"));
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_ref = Arc::clone(&server);
+        let sd_ref = Arc::clone(&shutdown);
+        let cfg = GdbServerConfig {
+            backend: GdbBackend::Sim,
+            max_sessions: None,
+            ..GdbServerConfig::default()
+        };
+
+        let handle = thread::spawn(move || {
+            srv_ref.run_with_idle_timeout(&cfg, &sd_ref, Duration::from_millis(400))
+        });
+
+        // 1. Abruptly disconnected client must not kill the GDB listener.
+        {
+            let mut bad = TcpStream::connect(addr).expect("connect bad");
+            let _ = bad.write_all(b"$qSupported#37");
+            let _ = bad.shutdown(Shutdown::Both);
+        }
+
+        // 2. Idle client is evicted after 400 ms, logged/counted, and does not freeze listener.
+        let _idle = TcpStream::connect(addr).expect("connect idle");
+        thread::sleep(Duration::from_millis(20));
+
+        let t0 = Instant::now();
+        let mut client = TcpStream::connect(addr).expect("connect healthy");
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+        assert_eq!(
+            exchange_rsp(&mut client, "QStartNoAckMode"),
+            format!("+{}", frame_packet("OK"))
+        );
+        assert_eq!(exchange_rsp(&mut client, "D"), frame_packet("OK"));
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "idle client must be evicted within idle_timeout"
+        );
+        drop(client);
+        drop(_idle);
+
+        shutdown.store(true, Ordering::Relaxed);
+        let reports = handle.join().expect("gdb tcp thread").expect("gdb tcp ok");
+        assert!(
+            !reports.is_empty(),
+            "healthy GDB client must succeed after failed/idle clients"
+        );
+        assert!(
+            server.failed_clients() >= 1,
+            "idle timeout must be recorded in failed_clients"
+        );
+    }
+
+    #[test]
+    fn gdb_unix_survives_idle_timeout_and_shutdown_interrupts_idle_client_promptly() {
+        // Part 1: Idle timeout evicts stalled client and serves next client.
+        let sock_path = temp_sock("unix-idle");
+        let server = Arc::new(GdbUnixServer::bind(&sock_path).expect("bind gdb unix"));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_ref = Arc::clone(&server);
+        let sd_ref = Arc::clone(&shutdown);
+        let cfg = GdbServerConfig {
+            backend: GdbBackend::Sim,
+            max_sessions: Some(1),
+            ..GdbServerConfig::default()
+        };
+
+        let handle = thread::spawn(move || {
+            srv_ref.run_with_idle_timeout(&cfg, &sd_ref, Duration::from_millis(400))
+        });
+
+        let _idle = UnixStream::connect(&sock_path).expect("connect idle unix");
+        thread::sleep(Duration::from_millis(20));
+
+        let mut client = UnixStream::connect(&sock_path).expect("connect healthy unix");
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+        assert_eq!(
+            exchange_rsp(&mut client, "QStartNoAckMode"),
+            format!("+{}", frame_packet("OK"))
+        );
+        assert_eq!(exchange_rsp(&mut client, "D"), frame_packet("OK"));
+        drop(client);
+        drop(_idle);
+
+        let reports = handle.join().expect("gdb unix thread").expect("gdb unix ok");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(server.failed_clients(), 1);
+        drop(server);
+        assert!(!sock_path.exists());
+
+        // Part 2: Shutdown wakes an idle client within <= 250 ms poll timeout.
+        let sock_path2 = temp_sock("unix-shutdown");
+        let server2 = GdbUnixServer::bind(&sock_path2).expect("bind gdb unix 2");
+        let shutdown2 = Arc::new(AtomicBool::new(false));
+        let sd2 = Arc::clone(&shutdown2);
+        let cfg2 = GdbServerConfig {
+            backend: GdbBackend::Sim,
+            max_sessions: None,
+            ..GdbServerConfig::default()
+        };
+        let handle2 = thread::spawn(move || {
+            let res = server2.run_with_idle_timeout(&cfg2, &sd2, Duration::from_secs(60));
+            drop(server2);
+            res
+        });
+
+        let _idle2 = UnixStream::connect(&sock_path2).expect("connect idle unix 2");
+        thread::sleep(Duration::from_millis(30));
+        let t0 = Instant::now();
+        shutdown2.store(true, Ordering::Relaxed);
+        let _reports2 = handle2
+            .join()
+            .expect("gdb unix 2 thread")
+            .expect("gdb unix 2 ok");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "shutdown must interrupt idle GDB client within poll timeout, took {:?}",
+            t0.elapsed()
+        );
+        drop(_idle2);
+        assert!(!sock_path2.exists());
+    }
+
+    #[test]
+    fn shutdown_aware_writer_enforces_shared_write_all_deadline_across_partial_writes() {
+        struct SlowPartialWriter {
+            interval: Duration,
+        }
+        impl Write for SlowPartialWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                thread::sleep(self.interval);
+                Ok(buf.len().min(1))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut writer = ShutdownAwareWriter {
+            inner: SlowPartialWriter {
+                interval: Duration::from_millis(40),
+            },
+            shutdown,
+            write_timeout: Duration::from_millis(160),
+        };
+
+        let t0 = Instant::now();
+        let err = writer
+            .write_all(&[b'A'; 64])
+            .expect_err("slow partial writes must hit shared write_all deadline");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "write_all deadline should fire near 160 ms, took {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn gdb_tcp_evicts_stray_garbage_trickle_within_idle_timeout_and_serves_next_client() {
+        let server = Arc::new(GdbTcpServer::bind("127.0.0.1:0").expect("bind gdb tcp"));
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_ref = Arc::clone(&server);
+        let sd_ref = Arc::clone(&shutdown);
+        let cfg = GdbServerConfig {
+            backend: GdbBackend::Sim,
+            max_sessions: Some(1),
+            ..GdbServerConfig::default()
+        };
+
+        let handle = thread::spawn(move || {
+            srv_ref.run_with_idle_timeout(&cfg, &sd_ref, Duration::from_millis(200))
+        });
+
+        let mut trickle_stream = TcpStream::connect(addr).expect("connect trickler");
+        let trickler = thread::spawn(move || {
+            for _ in 0..30 {
+                if trickle_stream.write_all(b"X").is_err() || trickle_stream.flush().is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        thread::sleep(Duration::from_millis(20));
+
+        let t0 = Instant::now();
+        let mut client = TcpStream::connect(addr).expect("connect healthy after trickler");
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+        assert_eq!(
+            exchange_rsp(&mut client, "QStartNoAckMode"),
+            format!("+{}", frame_packet("OK"))
+        );
+        assert_eq!(exchange_rsp(&mut client, "D"), frame_packet("OK"));
+        assert!(
+            t0.elapsed() < Duration::from_millis(1200),
+            "garbage trickle client must be evicted within ~200 ms, took {:?}",
+            t0.elapsed()
+        );
+        drop(client);
+
+        let reports = handle.join().expect("gdb tcp thread").expect("gdb tcp ok");
+        assert_eq!(reports.len(), 1);
+        assert!(server.failed_clients() >= 1);
+        let _ = trickler.join();
     }
 }

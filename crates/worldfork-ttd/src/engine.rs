@@ -7,7 +7,7 @@
 use core::fmt;
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cow_fork::{ArenaError, DirtyBitmap, GuestMemoryArena, RewindStats};
 use kvm_m2::KvmGuestDebug;
@@ -21,9 +21,9 @@ use crate::hw_debug::{
 };
 use crate::regs::{AARCH64_TARGET_XML, Arm64Regs, RegError};
 use crate::rsp::{
-    GDB_SIG_SEGV, RSP_SUPPORTED_FEATURES, RSP_VCONT_SUPPORTED, RspCommand, RspError,
-    RspFrameEvent, RspFramer, RspReply, StopReply, VContAction, VContKind, encode_hex,
-    format_qxfer_chunk, parse_command,
+    GDB_SIG_SEGV, RSP_MAX_FRAME_BUFFER_SIZE, RSP_MAX_PACKET_SIZE, RSP_MAX_READ_MEMORY_LEN,
+    RSP_SUPPORTED_FEATURES, RSP_VCONT_SUPPORTED, RspCommand, RspError, RspFrameEvent, RspFramer,
+    RspReply, StopReply, VContAction, VContKind, encode_hex, format_qxfer_chunk, parse_command,
 };
 
 /// POSIX errno codes formatted into GDB RSP `E<xx>` replies.
@@ -31,6 +31,21 @@ const GDB_ERR_EIO: u8 = 0x05;
 const GDB_ERR_EFAULT: u8 = 0x0e;
 const GDB_ERR_EINVAL: u8 = 0x16;
 const GDB_ERR_ENOSPC: u8 = 0x1c;
+
+/// Maximum consecutive NAK (`-`) retransmissions allowed for a single reply in ACK mode.
+const MAX_NAK_RETRANSMITS: u8 = 8;
+
+/// Hard cap on wire response bytes accumulated in one [`GdbRspSession::feed_bytes`] call.
+const MAX_FEED_OUTPUT_BYTES: usize = 2 * RSP_MAX_FRAME_BUFFER_SIZE;
+
+/// Maximum raw UTF-8 monitor output bytes so hex-encoded `$<hex>#<xx>` stays `<= RSP_MAX_PACKET_SIZE`.
+const MAX_MONITOR_RAW_OUTPUT_BYTES: usize = (RSP_MAX_PACKET_SIZE - 4) / 2;
+
+/// Maximum consecutive zero-command unframed reads before evicting a noisy/stalled peer.
+const MAX_CONSECUTIVE_GARBAGE_READS: usize = 64;
+
+/// Maximum consecutive zero-command reads while assembling a fragmented frame.
+const MAX_CONSECUTIVE_INCOMPLETE_READS: usize = 2048;
 
 /// Execution mode passed to [`TtdTarget::run_steps`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,8 +333,37 @@ impl<T: TtdTarget> TtdEngine<T> {
                 if (addr & 0x3) != 0 {
                     return Err(HwDebugError::UnalignedInstructionAddr { addr }.into());
                 }
-                // Verify target instruction address is mapped.
-                let _ = self.target.arena().resolve_guest_read(addr, 4)?;
+                // Software breakpoints transiently patch `BRK #0`, so they are valid ONLY inside
+                // writable CoW RAM (rejecting RO slabs with ReadOnlyWriteFault so GDB falls back
+                // to `Z1` hardware breakpoints).
+                let cow = self.target.arena().cow_ram();
+                let cow_base = cow.guest_phys_addr();
+                let cow_end = cow_base.checked_add(cow.len() as u64);
+                let req_end = addr.checked_add(4);
+                let in_cow_ram = matches!(
+                    (cow_end, req_end),
+                    (Some(ce), Some(re)) if addr >= cow_base && re <= ce
+                );
+                if !in_cow_ram {
+                    let in_ro_slot = self.target.arena().readonly_slots().iter().any(|ro| {
+                        let desc = ro.descriptor();
+                        matches!(
+                            (desc.guest_end(), req_end),
+                            (Some(ro_end), Some(re)) if addr < ro_end && desc.guest_phys_addr < re
+                        )
+                    });
+                    if in_ro_slot {
+                        return Err(ArenaError::ReadOnlyWriteFault {
+                            guest_phys_addr: addr,
+                        }
+                        .into());
+                    }
+                    return Err(ArenaError::UnmappedGuestAddr {
+                        guest_phys_addr: addr,
+                        len: 4,
+                    }
+                    .into());
+                }
                 self.sw_breakpoints.insert(addr);
                 Ok(())
             }
@@ -563,8 +607,6 @@ impl<T: TtdTarget> TtdEngine<T> {
         let from_tick = self.current_tick;
         let clamped_target = target_tick.min(self.max_observed_tick);
 
-        // Ensure live hardware dirty bitmap is synced before CoW in-place rewind.
-        let _ = self.target.sync_dirty_log()?;
         let cp_idx = self.timeline.latest_index_at_or_before(clamped_target);
         let cp_id = self.timeline.records()[cp_idx].id;
         let cp_tick = self.timeline.records()[cp_idx].tick;
@@ -632,7 +674,7 @@ impl<T: TtdTarget> TtdEngine<T> {
             self.last_rewind_metrics = Some(TtdRewindMetrics {
                 from_tick: start_tick,
                 target_tick: 0,
-                checkpoint_id: 0,
+                checkpoint_id: self.timeline.records()[0].id.0,
                 checkpoint_tick: 0,
                 intervals_scanned: 0,
                 intervals_pruned: self.timeline.len(),
@@ -761,7 +803,6 @@ impl<T: TtdTarget> TtdEngine<T> {
 
             if let Some((hit_tick, stop_reply)) = last_hit {
                 // Rewind cleanly to `idx` and position guest state at exact `hit_tick`.
-                let _ = self.target.sync_dirty_log()?;
                 let cow_pos = self.rewind_to_checkpoint_index(idx)?;
                 accumulate_cow_stats(&mut total_cow, cow_pos);
                 let steps_to_hit = hit_tick.saturating_sub(lower_tick);
@@ -791,7 +832,6 @@ impl<T: TtdTarget> TtdEngine<T> {
         }
 
         // No trap hit before `start_tick` -> position cleanly at beginning of history (`tick = 0`).
-        let _ = self.target.sync_dirty_log()?;
         let cow0 = self.rewind_to_checkpoint_index(0)?;
         accumulate_cow_stats(&mut total_cow, cow0);
         self.current_tick = 0;
@@ -802,7 +842,7 @@ impl<T: TtdTarget> TtdEngine<T> {
         self.last_rewind_metrics = Some(TtdRewindMetrics {
             from_tick: start_tick,
             target_tick: 0,
-            checkpoint_id: 0,
+            checkpoint_id: self.timeline.records()[0].id.0,
             checkpoint_tick: 0,
             intervals_scanned,
             intervals_pruned,
@@ -841,10 +881,15 @@ impl<T: TtdTarget> TtdEngine<T> {
                 if regs.apply_gdb_g_bytes(&bytes).is_err() {
                     return RspReply::Error(GDB_ERR_EINVAL);
                 }
+                if !regs.is_amx_quiescent() {
+                    return RspReply::Error(GDB_ERR_EIO);
+                }
                 if self.target.write_regs(&regs).is_err() {
                     return RspReply::Error(GDB_ERR_EIO);
                 }
-                self.invalidate_future_timeline_on_mutation();
+                if self.invalidate_future_timeline_on_mutation().is_err() {
+                    return RspReply::Error(GDB_ERR_EIO);
+                }
                 RspReply::Ok
             }
             RspCommand::ReadRegister(regno) => match self.target.read_regs() {
@@ -861,13 +906,21 @@ impl<T: TtdTarget> TtdEngine<T> {
                 if regs.write_gdb_reg(reg, &data).is_err() {
                     return RspReply::Error(GDB_ERR_EINVAL);
                 }
+                if !regs.is_amx_quiescent() {
+                    return RspReply::Error(GDB_ERR_EIO);
+                }
                 if self.target.write_regs(&regs).is_err() {
                     return RspReply::Error(GDB_ERR_EIO);
                 }
-                self.invalidate_future_timeline_on_mutation();
+                if self.invalidate_future_timeline_on_mutation().is_err() {
+                    return RspReply::Error(GDB_ERR_EIO);
+                }
                 RspReply::Ok
             }
             RspCommand::ReadMemory { addr, len } => {
+                if len > RSP_MAX_READ_MEMORY_LEN {
+                    return RspReply::Error(GDB_ERR_EINVAL);
+                }
                 match self.target.arena().resolve_guest_read(addr, len) {
                     Ok(bytes) => RspReply::Text(encode_hex(bytes)),
                     Err(_) => RspReply::Error(GDB_ERR_EFAULT),
@@ -875,9 +928,17 @@ impl<T: TtdTarget> TtdEngine<T> {
             }
             RspCommand::WriteMemoryHex { addr, data }
             | RspCommand::WriteMemoryBinary { addr, data } => {
+                let Ok(regs) = self.target.read_regs() else {
+                    return RspReply::Error(GDB_ERR_EIO);
+                };
+                if !regs.is_amx_quiescent() {
+                    return RspReply::Error(GDB_ERR_EIO);
+                }
                 match self.target.arena_mut().resolve_guest_write(addr, &data) {
                     Ok(()) => {
-                        self.invalidate_future_timeline_on_mutation();
+                        if self.invalidate_future_timeline_on_mutation().is_err() {
+                            return RspReply::Error(GDB_ERR_EIO);
+                        }
                         RspReply::Ok
                     }
                     Err(_) => RspReply::Error(GDB_ERR_EFAULT),
@@ -993,21 +1054,51 @@ impl<T: TtdTarget> TtdEngine<T> {
                 Err(err) => format!("checkpoint error: {err}\n"),
             }
         } else if trimmed == "timeline" {
-            let mut s = format!(
+            let header = format!(
                 "tick={} max_tick={} checkpoints={}\n",
                 self.current_tick,
                 self.max_observed_tick,
                 self.timeline.len()
             );
-            for rec in self.timeline.records() {
-                s.push_str(&format!(
+            let records = self.timeline.records();
+            // Keep the newest checkpoints within `MAX_MONITOR_RAW_OUTPUT_BYTES`
+            // (<= RSP_MAX_PACKET_SIZE / 2) and summarize any omitted older entries so
+            // hex-encoded wire replies never exceed `RSP_MAX_PACKET_SIZE`.
+            const MAX_OMITTED_NOTICE_LEN: usize = 64;
+            let mut kept_lines: Vec<String> = Vec::new();
+            let mut used = header.len();
+            for (rev_idx, rec) in records.iter().rev().enumerate() {
+                let line = format!(
                     "  cp#{} tick={} pc=0x{:x} dirty_pages={} reason={:?}\n",
                     rec.id.0,
                     rec.tick,
                     rec.regs.pc,
                     rec.dirty_since_prev.count_dirty(),
                     rec.reason
-                ));
+                );
+                let reserve = if rev_idx + 1 < records.len() {
+                    MAX_OMITTED_NOTICE_LEN
+                } else {
+                    0
+                };
+                if used + line.len() + reserve > MAX_MONITOR_RAW_OUTPUT_BYTES {
+                    break;
+                }
+                used += line.len();
+                kept_lines.push(line);
+            }
+            let omitted = records.len().saturating_sub(kept_lines.len());
+            let mut s = header;
+            if omitted > 0 {
+                let notice = format!("  ... ({omitted} older checkpoints omitted)\n");
+                if s.len() + notice.len() <= MAX_MONITOR_RAW_OUTPUT_BYTES {
+                    s.push_str(&notice);
+                }
+            }
+            for line in kept_lines.into_iter().rev() {
+                if s.len() + line.len() <= MAX_MONITOR_RAW_OUTPUT_BYTES {
+                    s.push_str(&line);
+                }
             }
             s
         } else if trimmed == "stats" {
@@ -1043,14 +1134,28 @@ impl<T: TtdTarget> TtdEngine<T> {
             "m2-kvm-ttd monitor commands: checkpoint | timeline | stats | rewind <tick>\n"
                 .to_string()
         };
-        RspReply::Text(encode_hex(output.as_bytes()))
+        let mut capped = output;
+        if capped.len() > MAX_MONITOR_RAW_OUTPUT_BYTES {
+            let mut end = MAX_MONITOR_RAW_OUTPUT_BYTES;
+            while end > 0 && !capped.is_char_boundary(end) {
+                end -= 1;
+            }
+            capped.truncate(end);
+        }
+        RspReply::Text(encode_hex(capped.as_bytes()))
     }
 
     fn set_pc(&mut self, new_pc: u64) -> Result<(), TtdError> {
         let mut regs = self.target.read_regs()?;
         regs.pc = new_pc;
+        if !regs.is_amx_quiescent() {
+            return Err(CheckpointError::AmxNotQuiescent {
+                amx_state_t: regs.amx_state_t,
+            }
+            .into());
+        }
         self.target.write_regs(&regs)?;
-        self.invalidate_future_timeline_on_mutation();
+        self.invalidate_future_timeline_on_mutation()?;
         Ok(())
     }
 
@@ -1086,6 +1191,7 @@ impl<T: TtdTarget> TtdEngine<T> {
     }
 
     fn rewind_to_checkpoint_index(&mut self, idx: usize) -> Result<RewindStats, TtdError> {
+        let _ = self.target.sync_dirty_log()?;
         let (regs, cow_stats, restored_pages) =
             self.timeline.rewind_to_index(self.target.arena_mut(), idx)?;
         self.target.write_regs(&regs)?;
@@ -1114,14 +1220,19 @@ impl<T: TtdTarget> TtdEngine<T> {
         Ok(done)
     }
 
-    /// Truncates future timeline checkpoints whenever the debugger mutates registers or RAM
-    /// while positioned earlier than `max_observed_tick`.
-    fn invalidate_future_timeline_on_mutation(&mut self) {
+    /// Unconditionally syncs KVM dirty pages, truncates checkpoints at `tick >= current_tick`
+    /// (replacing root when `current_tick == 0`), captures a fresh
+    /// [`CheckpointReason::TimelineBranch`] checkpoint at `current_tick`, and only upon success
+    /// resets `max_observed_tick = current_tick` and `pending_trap_step_over = false`.
+    fn invalidate_future_timeline_on_mutation(&mut self) -> Result<(), TtdError> {
+        let _ = self.target.sync_dirty_log()?;
+        let regs = self.target.read_regs()?;
+        let _ = self
+            .timeline
+            .capture_branch(self.target.arena_mut(), self.current_tick, regs)?;
         self.pending_trap_step_over = false;
-        if self.current_tick < self.max_observed_tick {
-            self.max_observed_tick = self.current_tick;
-            self.timeline.truncate_after_tick(self.current_tick);
-        }
+        self.max_observed_tick = self.current_tick;
+        Ok(())
     }
 }
 
@@ -1143,6 +1254,7 @@ pub struct GdbRspSession<T: TtdTarget> {
     framer: RspFramer,
     no_ack_mode: bool,
     last_reply_wire: Vec<u8>,
+    nak_retransmits: u8,
     finished: bool,
 }
 
@@ -1155,6 +1267,7 @@ impl<T: TtdTarget> GdbRspSession<T> {
             framer: RspFramer::new(),
             no_ack_mode: false,
             last_reply_wire: Vec::new(),
+            nak_retransmits: 0,
             finished: false,
         }
     }
@@ -1186,59 +1299,127 @@ impl<T: TtdTarget> GdbRspSession<T> {
         self.finished
     }
 
-    /// Feed arbitrary incoming RSP wire bytes and return the exact outgoing wire response bytes.
-    pub fn feed_bytes(&mut self, input: &[u8]) -> Vec<u8> {
-        self.framer.push(input);
+    fn record_last_reply(&mut self, wire: &[u8]) {
+        self.nak_retransmits = 0;
+        self.last_reply_wire.clear();
+        if !self.no_ack_mode {
+            self.last_reply_wire.extend_from_slice(wire);
+        }
+    }
+
+    /// Feed arbitrary incoming RSP wire bytes and return `(outgoing_wire_bytes, command_events)`.
+    pub fn feed_bytes_counted(&mut self, input: &[u8]) -> (Vec<u8>, usize) {
         let mut out = Vec::new();
+        let mut cmd_events = 0usize;
+        let mut nak_emitted_in_call = false;
 
-        while let Some(event) = self.framer.next_event() {
-            match event {
-                RspFrameEvent::Ack => {}
-                RspFrameEvent::Nak => {
-                    if !self.last_reply_wire.is_empty() {
-                        out.extend_from_slice(&self.last_reply_wire);
-                    }
-                }
-                RspFrameEvent::BadChecksum { .. } => {
-                    if !self.no_ack_mode {
-                        out.push(b'-');
-                    }
-                }
-                RspFrameEvent::Interrupt => {
-                    let reply = self.engine.handle_rsp_command(RspCommand::Interrupt);
-                    let wire = reply.to_wire_bytes();
-                    self.last_reply_wire.clone_from(&wire);
-                    out.extend_from_slice(&wire);
-                }
-                RspFrameEvent::Packet(payload) => {
-                    if !self.no_ack_mode {
-                        out.push(b'+');
-                    }
-                    let cmd_res = parse_command(&payload);
-                    let is_start_no_ack = matches!(cmd_res, Ok(RspCommand::StartNoAckMode));
-                    let is_detach_or_kill =
-                        matches!(cmd_res, Ok(RspCommand::Detach | RspCommand::Kill));
+        for mut chunk in input.chunks(4096) {
+            loop {
+                let consumed = self.framer.push_partial(chunk);
+                chunk = &chunk[consumed..];
+                let mut drained_any = false;
 
-                    let reply = match cmd_res {
-                        Ok(cmd) => self.engine.handle_rsp_command(cmd),
-                        Err(_) => RspReply::Error(GDB_ERR_EINVAL),
-                    };
-                    let wire = reply.to_wire_bytes();
-                    if !wire.is_empty() {
-                        self.last_reply_wire.clone_from(&wire);
-                        out.extend_from_slice(&wire);
+                while let Some(event) = self.framer.next_event() {
+                    drained_any = true;
+                    match event {
+                        RspFrameEvent::Ack => {
+                            self.last_reply_wire.clear();
+                            self.nak_retransmits = 0;
+                        }
+                        RspFrameEvent::Nak => {
+                            if !self.no_ack_mode
+                                && !nak_emitted_in_call
+                                && !self.last_reply_wire.is_empty()
+                                && self.nak_retransmits < MAX_NAK_RETRANSMITS
+                                && out.len().saturating_add(self.last_reply_wire.len())
+                                    <= MAX_FEED_OUTPUT_BYTES
+                            {
+                                self.nak_retransmits += 1;
+                                nak_emitted_in_call = true;
+                                out.extend_from_slice(&self.last_reply_wire);
+                            }
+                        }
+                        RspFrameEvent::BadChecksum { .. } => {
+                            if !self.no_ack_mode
+                                && out.len().saturating_add(1) <= MAX_FEED_OUTPUT_BYTES
+                            {
+                                out.push(b'-');
+                            }
+                        }
+                        RspFrameEvent::PacketTooLarge => {
+                            let wire = RspReply::Error(GDB_ERR_EINVAL).to_wire_bytes();
+                            self.record_last_reply(&wire);
+                            nak_emitted_in_call = false;
+                            let need = usize::from(!self.no_ack_mode) + wire.len();
+                            if out.len().saturating_add(need) <= MAX_FEED_OUTPUT_BYTES {
+                                if !self.no_ack_mode {
+                                    out.push(b'-');
+                                }
+                                out.extend_from_slice(&wire);
+                            }
+                        }
+                        RspFrameEvent::Interrupt => {
+                            cmd_events += 1;
+                            let reply = self.engine.handle_rsp_command(RspCommand::Interrupt);
+                            let wire = reply.to_wire_bytes();
+                            self.record_last_reply(&wire);
+                            nak_emitted_in_call = false;
+                            if out.len().saturating_add(wire.len()) <= MAX_FEED_OUTPUT_BYTES {
+                                out.extend_from_slice(&wire);
+                            }
+                        }
+                        RspFrameEvent::Packet(payload) => {
+                            cmd_events += 1;
+                            if !self.no_ack_mode
+                                && out.len().saturating_add(1) <= MAX_FEED_OUTPUT_BYTES
+                            {
+                                out.push(b'+');
+                            }
+                            let cmd_res = parse_command(&payload);
+                            let is_start_no_ack =
+                                matches!(cmd_res, Ok(RspCommand::StartNoAckMode));
+                            let is_detach_or_kill =
+                                matches!(cmd_res, Ok(RspCommand::Detach | RspCommand::Kill));
+
+                            let reply = match cmd_res {
+                                Ok(cmd) => self.engine.handle_rsp_command(cmd),
+                                Err(_) => RspReply::Error(GDB_ERR_EINVAL),
+                            };
+                            let wire = reply.to_wire_bytes();
+                            if !wire.is_empty() {
+                                self.record_last_reply(&wire);
+                                nak_emitted_in_call = false;
+                                if out.len().saturating_add(wire.len()) <= MAX_FEED_OUTPUT_BYTES {
+                                    out.extend_from_slice(&wire);
+                                }
+                            }
+                            if is_start_no_ack {
+                                self.no_ack_mode = true;
+                                self.last_reply_wire.clear();
+                                self.nak_retransmits = 0;
+                            }
+                            if is_detach_or_kill {
+                                self.finished = true;
+                                break;
+                            }
+                        }
                     }
-                    if is_start_no_ack {
-                        self.no_ack_mode = true;
-                    }
-                    if is_detach_or_kill {
-                        self.finished = true;
-                        break;
-                    }
+                }
+
+                if self.finished || chunk.is_empty() || (consumed == 0 && !drained_any) {
+                    break;
                 }
             }
+            if self.finished {
+                break;
+            }
         }
-        out
+        (out, cmd_events)
+    }
+
+    /// Feed arbitrary incoming RSP wire bytes and return the exact outgoing wire response bytes.
+    pub fn feed_bytes(&mut self, input: &[u8]) -> Vec<u8> {
+        self.feed_bytes_counted(input).0
     }
 
     /// Run the synchronous GDB RSP server loop over any `Read`/`Write` transport (e.g., `TcpStream`).
@@ -1247,16 +1428,68 @@ impl<T: TtdTarget> GdbRspSession<T> {
         reader: &mut R,
         writer: &mut W,
     ) -> io::Result<()> {
+        self.serve_stream_with_timeout(reader, writer, None)
+    }
+
+    /// Run the synchronous GDB RSP server loop with an optional per-packet assembly deadline
+    /// and strict consecutive zero-command read bounds so stray garbage or slow partial-packet
+    /// trickles cannot stall the listener indefinitely.
+    pub fn serve_stream_with_timeout<R: Read, W: Write>(
+        &mut self,
+        reader: &mut R,
+        writer: &mut W,
+        packet_timeout: Option<Duration>,
+    ) -> io::Result<()> {
         let mut buf = [0u8; 4096];
+        let mut zero_cmd_reads = 0usize;
+        let mut assembly_deadline: Option<Instant> = None;
+
         while !self.finished {
+            if let Some(deadline) = assembly_deadline
+                && Instant::now() >= deadline
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "GDB client packet assembly timeout",
+                ));
+            }
+            let read_start = Instant::now();
             let n = reader.read(&mut buf)?;
             if n == 0 {
                 break;
             }
-            let reply = self.feed_bytes(&buf[..n]);
+            let (reply, cmd_events) = self.feed_bytes_counted(&buf[..n]);
             if !reply.is_empty() {
                 writer.write_all(&reply)?;
                 writer.flush()?;
+            }
+            if cmd_events > 0 {
+                zero_cmd_reads = 0;
+                assembly_deadline = None;
+            } else {
+                zero_cmd_reads += 1;
+                if self.framer.buffered_len() == 0 && zero_cmd_reads >= MAX_CONSECUTIVE_GARBAGE_READS
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "GDB client exceeded consecutive unframed read limit",
+                    ));
+                }
+                if zero_cmd_reads >= MAX_CONSECUTIVE_INCOMPLETE_READS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "GDB client exceeded incomplete packet read limit",
+                    ));
+                }
+                if let Some(timeout) = packet_timeout {
+                    let deadline = *assembly_deadline.get_or_insert(read_start + timeout);
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "GDB client packet assembly timeout",
+                        ));
+                    }
+                }
             }
         }
         Ok(())

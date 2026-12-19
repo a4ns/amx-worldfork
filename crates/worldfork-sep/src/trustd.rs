@@ -19,6 +19,7 @@ use core::mem::{offset_of, size_of, zeroed};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::sep_mac::zeroize_slice;
@@ -66,10 +67,12 @@ pub const OP_SIGN_OUTCOME: u16 = 0x03;
 pub const OP_CHECKOUT_SECRET: u16 = 0x04;
 pub const OP_CANCEL: u16 = 0x05;
 
-/// Canonical signing domain separators matching `sep-abi`.
+/// Canonical signing domain separators matching `sep-abi` / locked SEP attestation contract.
 pub const DOMAIN_F9_COMMIT: u8 = 1;
 pub const DOMAIN_F11_VMSNAP: u8 = 2;
 pub const DOMAIN_F23_ARTIFACT: u8 = 3;
+pub const DOMAIN_SSH_AGENT: u8 = 4;
+pub const DOMAIN_F21_VEROGLASS: u8 = 5;
 
 const AF_UNIX: i32 = 1;
 const SOCK_SEQPACKET: i32 = 5;
@@ -198,17 +201,103 @@ pub struct SignOutcomeResp {
     pub signature: [u8; SEP_KEY_SIG_MAX],
 }
 
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Sealed marker trait for verified zero-padding `#[repr(C)]` wire types with no interior
+/// mutability whose entire `size_of::<Self>()` byte representation is initialized.
+///
+/// # Safety
+/// Every byte in `0..size_of::<Self>()` must be initialized with zero implicit padding and
+/// zero interior mutability (`UnsafeCell`), and all fields must be plain `Copy` value data.
+pub unsafe trait WirePod: Copy + sealed::Sealed {}
+
+impl sealed::Sealed for TrustReqHeader {}
+impl sealed::Sealed for TrustRespHeader {}
+impl sealed::Sealed for StatusPayload {}
+impl sealed::Sealed for SignOutcomeReq {}
+impl sealed::Sealed for SignOutcomeResp {}
+
+// SAFETY: All five wire types are `#[repr(C)]`, `Copy`, composed strictly of integer and
+// byte-array fields with no interior mutability, and proven below to have zero implicit
+// padding (`size_of::<T>()` equals the exact sum of explicit field sizes).
+unsafe impl WirePod for TrustReqHeader {}
+unsafe impl WirePod for TrustRespHeader {}
+unsafe impl WirePod for StatusPayload {}
+unsafe impl WirePod for SignOutcomeReq {}
+unsafe impl WirePod for SignOutcomeResp {}
+
 const _: () = {
     assert!(size_of::<TrustReqHeader>() == 16);
+    assert!(
+        size_of::<TrustReqHeader>()
+            == size_of::<u32>()
+                + size_of::<u16>()
+                + size_of::<u16>()
+                + size_of::<u32>()
+                + size_of::<u32>()
+    );
+    assert!(offset_of!(TrustReqHeader, magic) == 0);
+    assert!(offset_of!(TrustReqHeader, version) == 4);
+    assert!(offset_of!(TrustReqHeader, op) == 6);
+    assert!(offset_of!(TrustReqHeader, payload_len) == 8);
+    assert!(offset_of!(TrustReqHeader, flags) == 12);
+
     assert!(size_of::<TrustRespHeader>() == 16);
+    assert!(
+        size_of::<TrustRespHeader>()
+            == size_of::<u32>()
+                + size_of::<u16>()
+                + size_of::<u16>()
+                + size_of::<u32>()
+                + size_of::<u32>()
+    );
+    assert!(offset_of!(TrustRespHeader, magic) == 0);
+    assert!(offset_of!(TrustRespHeader, version) == 4);
+    assert!(offset_of!(TrustRespHeader, status) == 6);
+    assert!(offset_of!(TrustRespHeader, payload_len) == 8);
+    assert!(offset_of!(TrustRespHeader, flags) == 12);
+
     assert!(size_of::<StatusPayload>() == 80);
-    assert!(size_of::<SignOutcomeReq>() == 296);
-    assert!(size_of::<SignOutcomeResp>() == 76);
+    assert!(
+        size_of::<StatusPayload>()
+            == size_of::<u32>()
+                + size_of::<u32>()
+                + size_of::<u32>()
+                + size_of::<u8>()
+                + size_of::<[u8; SEP_KEY_PUB_LEN]>()
+                + size_of::<[u8; 2]>()
+    );
+    assert!(offset_of!(StatusPayload, abi_ver) == 0);
+    assert!(offset_of!(StatusPayload, lockout_flags) == 4);
+    assert!(offset_of!(StatusPayload, lockout_locked) == 8);
+    assert!(offset_of!(StatusPayload, kek_unlocked) == 12);
     assert!(offset_of!(StatusPayload, bio_pub_key) == 13);
+    assert!(offset_of!(StatusPayload, _pad) == 78);
+
+    assert!(size_of::<SignOutcomeReq>() == 296);
+    assert!(
+        size_of::<SignOutcomeReq>()
+            == size_of::<[u8; SEP_KEY_DIGEST_LEN]>()
+                + size_of::<[u8; SUMMARY_MAX_LEN]>()
+                + size_of::<u8>()
+                + size_of::<[u8; 3]>()
+                + size_of::<u32>()
+    );
+    assert!(offset_of!(SignOutcomeReq, digest_h) == 0);
     assert!(offset_of!(SignOutcomeReq, summary_utf8) == 32);
     assert!(offset_of!(SignOutcomeReq, domain_sep) == 288);
+    assert!(offset_of!(SignOutcomeReq, _pad) == 289);
     assert!(offset_of!(SignOutcomeReq, timeout_ms) == 292);
+
+    assert!(size_of::<SignOutcomeResp>() == 76);
+    assert!(
+        size_of::<SignOutcomeResp>() == size_of::<u32>() + size_of::<[u8; SEP_KEY_SIG_MAX]>()
+    );
+    assert!(offset_of!(SignOutcomeResp, sig_len) == 0);
     assert!(offset_of!(SignOutcomeResp, signature) == 4);
+
     assert!(size_of::<TrustReqHeader>() + size_of::<SignOutcomeReq>() <= TRUSTD_MAX_FRAME_LEN);
     assert!(size_of::<TrustReqHeader>() + SEP_KEY_SEALED_MAX <= TRUSTD_MAX_FRAME_LEN);
 };
@@ -270,21 +359,22 @@ pub struct DerSignature {
 }
 
 impl DerSignature {
-    /// Returns the populated DER signature byte slice (`1..=72 B`).
+    /// Returns the populated DER signature byte slice (`0..=72 B`, clamped to `SEP_KEY_SIG_MAX`).
     #[inline]
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        &self.bytes[..self.len]
+        let len = self.len.min(SEP_KEY_SIG_MAX);
+        &self.bytes[..len]
     }
 
-    /// Performs basic ASN.1 `SEQUENCE` framing sanity checks on a DER ECDSA signature.
+    /// Validates strict canonical ASN.1 `SEQUENCE { INTEGER r, INTEGER s }` DER encoding
+    /// with `1 <= r, s < n` for NIST P-256.
     #[must_use]
     pub fn is_plausible_ecdsa_der(&self) -> bool {
-        let s = self.as_slice();
-        if s.len() < 8 || s.len() > SEP_KEY_SIG_MAX {
+        if self.len < 8 || self.len > SEP_KEY_SIG_MAX {
             return false;
         }
-        s[0] == 0x30 && usize::from(s[1]) + 2 == s.len() && s[2] == 0x02
+        crate::p256::parse_p256_der_signature(&self.bytes[..self.len]).is_ok()
     }
 }
 
@@ -420,19 +510,73 @@ fn build_unix_addr(sock_path: &Path) -> Result<(SockAddrUn, u32), TrustdError> {
 }
 
 #[inline]
-fn struct_as_bytes<T>(val: &T) -> &[u8] {
-    // SAFETY: Used strictly on packed/padded `#[repr(C)]` wire headers/payloads with all
-    // padding fields explicitly initialized.
+fn struct_as_bytes<T: WirePod>(val: &T) -> &[u8] {
+    // SAFETY: `T: WirePod` is sealed strictly to verified zero-padding, no-interior-mutability
+    // `#[repr(C)]` wire types whose full `size_of::<T>()` byte representation is initialized.
     unsafe { core::slice::from_raw_parts(core::ptr::from_ref(val).cast::<u8>(), size_of::<T>()) }
+}
+
+/// Stack-allocated `4 KiB` SEQPACKET frame scratch buffer volatile-zeroized on every exit path.
+struct ZeroizeFrameBuf {
+    buf: [u8; TRUSTD_MAX_FRAME_LEN],
+}
+
+impl ZeroizeFrameBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0u8; TRUSTD_MAX_FRAME_LEN],
+        }
+    }
+}
+
+impl Drop for ZeroizeFrameBuf {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.buf);
+    }
+}
+
+fn open_unix_seqpacket(sock_path: &Path, timeout: Duration) -> Result<OwnedFd, TrustdError> {
+    if timeout.is_zero() {
+        return Err(TrustdError::InvalidInput("timeout must be non-zero"));
+    }
+    let (addr, addrlen) = build_unix_addr(sock_path)?;
+
+    // SAFETY: Valid `socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)` call.
+    let raw = unsafe { socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0) };
+    if raw < 0 {
+        return Err(TrustdError::Io(io::Error::last_os_error()));
+    }
+    // SAFETY: `raw` is a newly created valid socket fd.
+    let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+    set_socket_timeouts(owned.as_raw_fd(), timeout)?;
+
+    // SAFETY: `addr` and `addrlen` describe a valid NUL-terminated `sockaddr_un`.
+    let rc = unsafe { connect(owned.as_raw_fd(), (&raw const addr).cast(), addrlen) };
+    if rc != 0 {
+        return Err(TrustdError::Io(io::Error::last_os_error()));
+    }
+    Ok(owned)
 }
 
 // ============================================================================
 // `SepTrustdClient`
 // ============================================================================
 
+struct TrustdConn {
+    fd: Option<OwnedFd>,
+    tainted: bool,
+    sock_path: Option<PathBuf>,
+}
+
 /// Synchronous `AF_UNIX` `SOCK_SEQPACKET` client for `sep-trustd.service`.
+///
+/// Serializes all RPC exchanges through an internal [`Mutex`] across `send` + `poll` + `recv`,
+/// volatile-zeroizes frame buffers on every exit path, and closes/taints the underlying socket
+/// if a timeout or I/O error occurs after sending a request so stale replies can never poison
+/// subsequent RPCs.
 pub struct SepTrustdClient {
-    fd: OwnedFd,
+    conn: Mutex<TrustdConn>,
     default_timeout: Duration,
 }
 
@@ -447,28 +591,13 @@ impl SepTrustdClient {
 
     /// Connects an `AF_UNIX` `SOCK_SEQPACKET | SOCK_CLOEXEC` socket to `sock_path`.
     pub fn connect(sock_path: &Path, timeout: Duration) -> Result<Self, TrustdError> {
-        if timeout.is_zero() {
-            return Err(TrustdError::InvalidInput("timeout must be non-zero"));
-        }
-        let (addr, addrlen) = build_unix_addr(sock_path)?;
-
-        // SAFETY: Valid `socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)` call.
-        let raw = unsafe { socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0) };
-        if raw < 0 {
-            return Err(TrustdError::Io(io::Error::last_os_error()));
-        }
-        // SAFETY: `raw` is a newly created valid socket fd.
-        let owned = unsafe { OwnedFd::from_raw_fd(raw) };
-        set_socket_timeouts(owned.as_raw_fd(), timeout)?;
-
-        // SAFETY: `addr` and `addrlen` describe a valid NUL-terminated `sockaddr_un`.
-        let rc = unsafe { connect(owned.as_raw_fd(), (&raw const addr).cast(), addrlen) };
-        if rc != 0 {
-            return Err(TrustdError::Io(io::Error::last_os_error()));
-        }
-
+        let owned = open_unix_seqpacket(sock_path, timeout)?;
         Ok(Self {
-            fd: owned,
+            conn: Mutex::new(TrustdConn {
+                fd: Some(owned),
+                tainted: false,
+                sock_path: Some(sock_path.to_path_buf()),
+            }),
             default_timeout: timeout,
         })
     }
@@ -477,7 +606,11 @@ impl SepTrustdClient {
     pub fn from_fd(fd: OwnedFd, timeout: Duration) -> Result<Self, TrustdError> {
         set_socket_timeouts(fd.as_raw_fd(), timeout)?;
         Ok(Self {
-            fd,
+            conn: Mutex::new(TrustdConn {
+                fd: Some(fd),
+                tainted: false,
+                sock_path: None,
+            }),
             default_timeout: timeout,
         })
     }
@@ -491,13 +624,13 @@ impl SepTrustdClient {
 
     /// Queries SEP ABI version, Touch-ID lockout flags, KEK unlock bit, and pinned P-256 public key.
     pub fn status(&self) -> Result<StatusPayload, TrustdError> {
-        let payload = self.raw_rpc(OP_STATUS, 0, &[], self.default_timeout)?;
-        if payload.len() != size_of::<StatusPayload>() {
-            return Err(TrustdError::Protocol("OP_STATUS payload size mismatch"));
-        }
-        // SAFETY: Length verified exact match for `StatusPayload`.
-        let st = unsafe { core::ptr::read_unaligned(payload.as_ptr().cast::<StatusPayload>()) };
-        Ok(st)
+        self.raw_rpc_with(OP_STATUS, 0, &[], self.default_timeout, |payload| {
+            if payload.len() != size_of::<StatusPayload>() {
+                return Err(TrustdError::Protocol("OP_STATUS payload size mismatch"));
+            }
+            // SAFETY: Length verified exact match for `StatusPayload: WirePod`.
+            Ok(unsafe { core::ptr::read_unaligned(payload.as_ptr().cast::<StatusPayload>()) })
+        })
     }
 
     /// Requests blocking Touch-ID `SEP_KEY_UNSEAL` (`OP_UNSEAL_CAP`) for a sealed blob (`1..=256 B`).
@@ -514,10 +647,13 @@ impl SepTrustdClient {
         let clamped_ms = timeout_ms.clamp(1_000, 30_000);
         let rpc_timeout =
             Duration::from_millis(u64::from(clamped_ms) + 2_000).max(self.default_timeout);
-        let mut payload = self.raw_rpc(OP_UNSEAL_CAP, 0, sealed_blob, rpc_timeout)?;
-        let secret = UnsealedSecret::from_slice(&payload);
-        zeroize_slice(&mut payload);
-        secret
+        self.raw_rpc_with(
+            OP_UNSEAL_CAP,
+            0,
+            sealed_blob,
+            rpc_timeout,
+            UnsealedSecret::from_slice,
+        )
     }
 
     /// Requests blocking Touch-ID `SEP_KEY_SIGN` (`OP_SIGN_OUTCOME`) over a 32-byte digest `H`.
@@ -538,22 +674,37 @@ impl SepTrustdClient {
         };
         let rpc_timeout =
             Duration::from_millis(u64::from(clamped_ms) + 2_000).max(self.default_timeout);
-        let payload = self.raw_rpc(OP_SIGN_OUTCOME, 0, struct_as_bytes(&req), rpc_timeout)?;
-        if payload.len() != size_of::<SignOutcomeResp>() {
-            return Err(TrustdError::Protocol(
-                "OP_SIGN_OUTCOME payload size mismatch",
-            ));
-        }
-        // SAFETY: Length verified exact match for `SignOutcomeResp`.
-        let resp = unsafe { core::ptr::read_unaligned(payload.as_ptr().cast::<SignOutcomeResp>()) };
-        let sig_len = resp.sig_len as usize;
-        if !(1..=SEP_KEY_SIG_MAX).contains(&sig_len) {
-            return Err(TrustdError::Protocol("invalid DER signature length"));
-        }
-        Ok(DerSignature {
-            bytes: resp.signature,
-            len: sig_len,
-        })
+        self.raw_rpc_with(
+            OP_SIGN_OUTCOME,
+            0,
+            struct_as_bytes(&req),
+            rpc_timeout,
+            |payload| {
+                if payload.len() != size_of::<SignOutcomeResp>() {
+                    return Err(TrustdError::Protocol(
+                        "OP_SIGN_OUTCOME payload size mismatch",
+                    ));
+                }
+                // SAFETY: Length verified exact match for `SignOutcomeResp: WirePod`.
+                let resp = unsafe {
+                    core::ptr::read_unaligned(payload.as_ptr().cast::<SignOutcomeResp>())
+                };
+                let sig_len = resp.sig_len as usize;
+                if !(1..=SEP_KEY_SIG_MAX).contains(&sig_len) {
+                    return Err(TrustdError::Protocol("invalid DER signature length"));
+                }
+                let sig = DerSignature {
+                    bytes: resp.signature,
+                    len: sig_len,
+                };
+                if !sig.is_plausible_ecdsa_der() {
+                    return Err(TrustdError::Protocol(
+                        "malformed ASN.1 DER ECDSA signature",
+                    ));
+                }
+                Ok(sig)
+            },
+        )
     }
 
     /// Convenience helper signing an F11 VM snapshot commitment digest under [`DOMAIN_F11_VMSNAP`].
@@ -571,21 +722,18 @@ impl SepTrustdClient {
         if slot.is_empty() || slot.len() > 256 {
             return Err(TrustdError::InvalidInput("secret slot name length out of range"));
         }
-        let mut payload = self.raw_rpc(
+        self.raw_rpc_with(
             OP_CHECKOUT_SECRET,
             0,
             slot.as_bytes(),
             self.default_timeout,
-        )?;
-        let secret = UnsealedSecret::from_slice(&payload);
-        zeroize_slice(&mut payload);
-        secret
+            UnsealedSecret::from_slice,
+        )
     }
 
     /// Sends `OP_CANCEL` (`SEP_KEY_CANCEL`) to abort any in-flight Touch-ID wait.
     pub fn cancel(&self) -> Result<(), TrustdError> {
-        let _ = self.raw_rpc(OP_CANCEL, 0, &[], self.default_timeout)?;
-        Ok(())
+        self.raw_rpc_with(OP_CANCEL, 0, &[], self.default_timeout, |_| Ok(()))
     }
 
     /// Executes one framed `TrustReqHeader` -> `TrustRespHeader` exchange over `SOCK_SEQPACKET`.
@@ -596,6 +744,17 @@ impl SepTrustdClient {
         payload: &[u8],
         timeout: Duration,
     ) -> Result<Vec<u8>, TrustdError> {
+        self.raw_rpc_with(op, flags, payload, timeout, |resp| Ok(resp.to_vec()))
+    }
+
+    fn raw_rpc_with<T>(
+        &self,
+        op: u16,
+        flags: u32,
+        payload: &[u8],
+        timeout: Duration,
+        parse: impl FnOnce(&[u8]) -> Result<T, TrustdError>,
+    ) -> Result<T, TrustdError> {
         if timeout.is_zero() {
             return Err(TrustdError::InvalidInput("timeout must be non-zero"));
         }
@@ -613,32 +772,61 @@ impl SepTrustdClient {
             payload_len: payload.len() as u32,
             flags,
         };
-        let mut frame = Vec::with_capacity(total_len);
-        frame.extend_from_slice(struct_as_bytes(&hdr));
-        frame.extend_from_slice(payload);
 
-        let fd = self.fd.as_raw_fd();
-        let deadline = Instant::now() + timeout;
-
-        loop {
-            // SAFETY: `fd` is open and `frame` is a valid contiguous buffer.
-            let sent = unsafe { send(fd, frame.as_ptr().cast(), frame.len(), MSG_NOSIGNAL) };
-            if sent >= 0 {
-                if sent as usize != frame.len() {
-                    return Err(TrustdError::Protocol("short SEQPACKET send"));
-                }
-                break;
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if conn.tainted || conn.fd.is_none() {
+            if let Some(ref path) = conn.sock_path {
+                let fresh = open_unix_seqpacket(path, self.default_timeout)?;
+                conn.fd = Some(fresh);
+                conn.tainted = false;
+            } else {
+                return Err(TrustdError::Protocol(
+                    "connection tainted after incomplete RPC; reconnect required",
+                ));
             }
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(EINTR) && Instant::now() < deadline {
-                continue;
-            }
-            return Err(TrustdError::from(err));
         }
 
+        let fd = conn
+            .fd
+            .as_ref()
+            .ok_or(TrustdError::Protocol("missing trustd socket fd"))?
+            .as_raw_fd();
+        let deadline = Instant::now() + timeout;
+
+        {
+            let mut tx = ZeroizeFrameBuf::new();
+            tx.buf[..size_of::<TrustReqHeader>()].copy_from_slice(struct_as_bytes(&hdr));
+            tx.buf[size_of::<TrustReqHeader>()..total_len].copy_from_slice(payload);
+
+            loop {
+                // SAFETY: `fd` is owned under lock and `tx.buf[..total_len]` is valid contiguous memory.
+                let sent = unsafe { send(fd, tx.buf.as_ptr().cast(), total_len, MSG_NOSIGNAL) };
+                if sent >= 0 {
+                    if sent as usize != total_len {
+                        conn.fd = None;
+                        conn.tainted = true;
+                        return Err(TrustdError::Protocol("short SEQPACKET send"));
+                    }
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(EINTR) && Instant::now() < deadline {
+                    continue;
+                }
+                conn.fd = None;
+                conn.tainted = true;
+                return Err(TrustdError::from(err));
+            }
+        }
+
+        // Request is now in flight on `fd`. Any timeout or error before consuming the atomic
+        // SEQPACKET response record closes & taints `conn` so stale replies can never desync
+        // or cross-deliver onto a subsequent RPC.
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                conn.fd = None;
+                conn.tainted = true;
                 return Err(TrustdError::Timeout);
             }
             let wait_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
@@ -650,6 +838,8 @@ impl SepTrustdClient {
             // SAFETY: Single valid `PollFd` pointer with `nfds = 1`.
             let prc = unsafe { poll(&raw mut pfd, 1, wait_ms) };
             if prc == 0 {
+                conn.fd = None;
+                conn.tainted = true;
                 return Err(TrustdError::Timeout);
             }
             if prc < 0 {
@@ -657,6 +847,8 @@ impl SepTrustdClient {
                 if err.raw_os_error() == Some(EINTR) {
                     continue;
                 }
+                conn.fd = None;
+                conn.tainted = true;
                 return Err(TrustdError::Io(err));
             }
             if (pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
@@ -664,10 +856,10 @@ impl SepTrustdClient {
             }
         }
 
-        let mut buf = [0u8; TRUSTD_MAX_FRAME_LEN];
+        let mut rx = ZeroizeFrameBuf::new();
         let n = loop {
-            // SAFETY: `fd` is open and `buf` is writable for `buf.len()` bytes.
-            let r = unsafe { recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+            // SAFETY: `fd` is owned under lock and `rx.buf` is writable for `rx.buf.len()` bytes.
+            let r = unsafe { recv(fd, rx.buf.as_mut_ptr().cast(), rx.buf.len(), 0) };
             if r >= 0 {
                 break r as usize;
             }
@@ -675,10 +867,14 @@ impl SepTrustdClient {
             if err.raw_os_error() == Some(EINTR) && Instant::now() < deadline {
                 continue;
             }
+            conn.fd = None;
+            conn.tainted = true;
             return Err(TrustdError::from(err));
         };
 
         if n == 0 {
+            conn.fd = None;
+            conn.tainted = true;
             return Err(TrustdError::Io(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "sep-trustd closed SEQPACKET connection",
@@ -689,7 +885,8 @@ impl SepTrustdClient {
         }
 
         // SAFETY: `n >= size_of::<TrustRespHeader>()` verified above.
-        let resp_hdr = unsafe { core::ptr::read_unaligned(buf.as_ptr().cast::<TrustRespHeader>()) };
+        let resp_hdr =
+            unsafe { core::ptr::read_unaligned(rx.buf.as_ptr().cast::<TrustRespHeader>()) };
         if resp_hdr.magic != TRUSTD_PROTO_MAGIC {
             return Err(TrustdError::Protocol("bad response magic"));
         }
@@ -706,7 +903,7 @@ impl SepTrustdClient {
             });
         }
 
-        Ok(buf[size_of::<TrustRespHeader>()..n].to_vec())
+        parse(&rx.buf[size_of::<TrustRespHeader>()..n])
     }
 }
 
@@ -851,10 +1048,22 @@ pub fn send_resp_frame(fd: RawFd, status: u16, payload: &[u8]) -> io::Result<()>
     Ok(())
 }
 
-/// Serializes any fixed `#[repr(C)]` wire struct to bytes for mock server tests.
+/// Serializes a verified zero-padding `#[repr(C)]` [`WirePod`] struct to bytes.
+///
+/// Types with uninitialized padding or interior mutability are rejected at compile time:
+///
+/// ```compile_fail
+/// let padded = (1u8, 2u64);
+/// let _ = worldfork_sep::wire_struct_bytes(&padded);
+/// ```
+///
+/// ```compile_fail
+/// let cell = core::cell::Cell::new(0u8);
+/// let _ = worldfork_sep::wire_struct_bytes(&cell);
+/// ```
 #[inline]
 #[must_use]
-pub fn wire_struct_bytes<T>(val: &T) -> &[u8] {
+pub fn wire_struct_bytes<T: WirePod>(val: &T) -> &[u8] {
     struct_as_bytes(val)
 }
 
@@ -1118,5 +1327,189 @@ mod tests {
         let end2 = enc2.iter().position(|&b| b == 0).unwrap_or(enc2.len());
         let dec2 = core::str::from_utf8(&enc2[..end2]).expect("valid emoji utf8");
         assert_eq!(dec2.len(), 253); // 1 + 63 * 4
+    }
+
+    #[test]
+    fn wire_struct_bytes_matches_exact_le_layout_for_all_wire_pod_types() {
+        let req_hdr = TrustReqHeader {
+            magic: TRUSTD_PROTO_MAGIC,
+            version: TRUSTD_PROTO_VERSION,
+            op: OP_SIGN_OUTCOME,
+            payload_len: 296,
+            flags: 7,
+        };
+        let req_bytes = wire_struct_bytes(&req_hdr);
+        assert_eq!(req_bytes.len(), 16);
+        assert_eq!(&req_bytes[0..4], &TRUSTD_PROTO_MAGIC.to_le_bytes());
+        assert_eq!(&req_bytes[4..6], &TRUSTD_PROTO_VERSION.to_le_bytes());
+        assert_eq!(&req_bytes[6..8], &OP_SIGN_OUTCOME.to_le_bytes());
+        assert_eq!(&req_bytes[8..12], &296u32.to_le_bytes());
+        assert_eq!(&req_bytes[12..16], &7u32.to_le_bytes());
+
+        let resp_hdr = TrustRespHeader {
+            magic: TRUSTD_PROTO_MAGIC,
+            version: TRUSTD_PROTO_VERSION,
+            status: 13,
+            payload_len: 0,
+            flags: 1,
+        };
+        let resp_bytes = wire_struct_bytes(&resp_hdr);
+        assert_eq!(resp_bytes.len(), 16);
+        assert_eq!(&resp_bytes[6..8], &13u16.to_le_bytes());
+
+        let status = StatusPayload {
+            abi_ver: SEP_KEY_IFACE_VERSION,
+            lockout_flags: 0xAA,
+            lockout_locked: 1,
+            kek_unlocked: 1,
+            bio_pub_key: [0x04u8; SEP_KEY_PUB_LEN],
+            _pad: [0u8; 2],
+        };
+        let st_bytes = wire_struct_bytes(&status);
+        assert_eq!(st_bytes.len(), 80);
+        assert_eq!(&st_bytes[0..4], &SEP_KEY_IFACE_VERSION.to_le_bytes());
+        assert_eq!(st_bytes[12], 1);
+        assert_eq!(&st_bytes[13..78], &[0x04u8; SEP_KEY_PUB_LEN]);
+
+        let sign_req = SignOutcomeReq {
+            digest_h: [0x5Au8; SEP_KEY_DIGEST_LEN],
+            summary_utf8: encode_summary_utf8("wire-pod-test"),
+            domain_sep: DOMAIN_F11_VMSNAP,
+            _pad: [0u8; 3],
+            timeout_ms: 5_000,
+        };
+        let sr_bytes = wire_struct_bytes(&sign_req);
+        assert_eq!(sr_bytes.len(), 296);
+        assert_eq!(sr_bytes[288], DOMAIN_F11_VMSNAP);
+        assert_eq!(&sr_bytes[292..296], &5_000u32.to_le_bytes());
+
+        let sign_resp = SignOutcomeResp {
+            sig_len: 8,
+            signature: [0x30u8; SEP_KEY_SIG_MAX],
+        };
+        let sresp_bytes = wire_struct_bytes(&sign_resp);
+        assert_eq!(sresp_bytes.len(), 76);
+        assert_eq!(&sresp_bytes[0..4], &8u32.to_le_bytes());
+    }
+
+    #[test]
+    fn concurrent_shared_client_serializes_rpcs_without_cross_delivery() {
+        use std::sync::Arc;
+
+        let (client_fd, server_fd) = socketpair_seqpacket().expect("socketpair");
+        let threads = 6usize;
+        let iters = 25usize;
+        let total = threads * iters;
+
+        let server = thread::spawn(move || {
+            let sfd = server_fd.as_raw_fd();
+            for _ in 0..total {
+                let (hdr, payload) = recv_req_frame(sfd).expect("recv").expect("req frame");
+                assert_eq!(hdr.op, OP_CHECKOUT_SECRET);
+                let mut secret = b"sec:".to_vec();
+                secret.extend_from_slice(&payload);
+                send_resp_frame(sfd, 0, &secret).expect("send secret");
+            }
+        });
+
+        let client =
+            Arc::new(SepTrustdClient::from_fd(client_fd, Duration::from_secs(5)).expect("client"));
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let c = Arc::clone(&client);
+            handles.push(thread::spawn(move || {
+                for iter in 0..iters {
+                    let slot = format!("t{tid}-i{iter}");
+                    let expected = format!("sec:{slot}");
+                    let sec = c.checkout_secret(&slot).expect("checkout_secret");
+                    assert_eq!(sec.as_slice(), expected.as_bytes());
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("caller thread");
+        }
+        drop(client);
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn post_timeout_taints_fd_and_prevents_stale_reply_poisoning() {
+        // 1. `from_fd` client: post-send timeout closes & taints fd so a late reply from the
+        //    peer can NEVER be cross-delivered to a subsequent RPC.
+        let (client_fd, server_fd) = socketpair_seqpacket().expect("socketpair");
+        let client =
+            SepTrustdClient::from_fd(client_fd, Duration::from_millis(50)).expect("client");
+
+        let server = thread::spawn(move || {
+            let sfd = server_fd.as_raw_fd();
+            let (hdr, _) = recv_req_frame(sfd).expect("recv").expect("req1");
+            assert_eq!(hdr.op, OP_CHECKOUT_SECRET);
+            // Stall past client timeout, then attempt to inject a stale poison secret.
+            thread::sleep(Duration::from_millis(120));
+            let _ = send_resp_frame(sfd, 0, b"STALE_POISON_SECRET");
+        });
+
+        assert!(matches!(
+            client.checkout_secret("slot-a"),
+            Err(TrustdError::Timeout)
+        ));
+        server.join().expect("server");
+        // Subsequent RPC on the tainted socketpair MUST fail closed (never read stale poison!).
+        assert!(matches!(
+            client.checkout_secret("slot-b"),
+            Err(TrustdError::Protocol(_))
+        ));
+
+        // 2. `connect` client: post-send timeout drops the stale connection and transparently
+        //    reconnects on a fresh socket for the next RPC, never reading conn #1's stale reply.
+        let sock_path = temp_sock_path("taint-reconnect");
+        let listener = LoopbackTrustdListener::bind(&sock_path).expect("bind");
+
+        let server2 = thread::spawn(move || {
+            // Connection #1: stall past timeout, then try sending stale poison.
+            let conn1 = listener.accept().expect("accept1");
+            let (hdr1, _) = recv_req_frame(conn1.as_raw_fd())
+                .expect("recv1")
+                .expect("req1");
+            assert_eq!(hdr1.op, OP_CHECKOUT_SECRET);
+            thread::sleep(Duration::from_millis(120));
+            let _ = send_resp_frame(conn1.as_raw_fd(), 0, b"STALE_CONN1_SECRET");
+
+            // Connection #2: serves fresh secret cleanly.
+            let conn2 = listener.accept().expect("accept2");
+            let (hdr2, payload2) = recv_req_frame(conn2.as_raw_fd())
+                .expect("recv2")
+                .expect("req2");
+            assert_eq!(hdr2.op, OP_CHECKOUT_SECRET);
+            assert_eq!(payload2, b"slot-fresh");
+            send_resp_frame(conn2.as_raw_fd(), 0, b"FRESH_CONN2_SECRET").expect("send2");
+        });
+
+        let c2 = SepTrustdClient::connect(&sock_path, Duration::from_secs(2)).expect("connect");
+        assert!(matches!(
+            c2.raw_rpc(
+                OP_CHECKOUT_SECRET,
+                0,
+                b"slot-stale",
+                Duration::from_millis(50),
+            ),
+            Err(TrustdError::Timeout)
+        ));
+        let fresh = c2
+            .checkout_secret("slot-fresh")
+            .expect("reconnect and fetch fresh secret");
+        assert_eq!(fresh.as_slice(), b"FRESH_CONN2_SECRET");
+        drop(c2);
+        server2.join().expect("server2");
+    }
+
+    #[test]
+    fn zeroize_frame_buf_wipes_sensitive_bytes_on_drop() {
+        let mut frame = ZeroizeFrameBuf::new();
+        frame.buf[..32].fill(0xA5);
+        assert!(frame.buf[..32].iter().all(|&b| b == 0xA5));
+        zeroize_slice(&mut frame.buf);
+        assert!(frame.buf.iter().all(|&b| b == 0));
     }
 }

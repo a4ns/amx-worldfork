@@ -45,10 +45,11 @@ pub use regs::{
     GDB_REG_CPSR, GDB_REG_PC, GDB_REG_SP, PSTATE_EL1H_DAIF, RegError,
 };
 pub use rsp::{
-    RSP_INTERRUPT_BYTE, RSP_MAX_PACKET_SIZE, RSP_SUPPORTED_FEATURES, RSP_VCONT_SUPPORTED,
-    RspCommand, RspError, RspFrameEvent, RspFramer, RspReply, StopReply, ThreadId, VContAction,
-    VContKind, decode_hex, decode_rsp_rle, encode_hex, escape_rsp_binary, format_qxfer_chunk,
-    frame_packet, frame_packet_bytes, parse_command, rsp_checksum, unescape_rsp_binary,
+    RSP_INTERRUPT_BYTE, RSP_MAX_FRAME_BUFFER_SIZE, RSP_MAX_PACKET_SIZE, RSP_MAX_READ_MEMORY_LEN,
+    RSP_SUPPORTED_FEATURES, RSP_VCONT_SUPPORTED, RspCommand, RspError, RspFrameEvent, RspFramer,
+    RspReply, StopReply, ThreadId, VContAction, VContKind, decode_hex, decode_rsp_rle, encode_hex,
+    escape_rsp_binary, format_qxfer_chunk, frame_packet, frame_packet_bytes, parse_command,
+    rsp_checksum, unescape_rsp_binary,
 };
 pub use sim_target::{SimEl1Target, TTD_COOP_HVC_FUNC_ID, encode_insns_le};
 
@@ -749,5 +750,724 @@ mod tests {
         let m = engine.last_rewind_metrics().expect("metrics");
         assert_eq!(m.replayed_steps, 0);
         assert!(m.within_25ms_budget);
+    }
+
+    #[test]
+    fn live_kvm_m2_multi_interval_reverse_continue_scrubs_future_dirty_pages() {
+        let program = multi_phase_ttd_program();
+        let target = match KvmEl1Target::from_program(16, &program) {
+            Ok(t) => t,
+            Err(KvmTargetInitError::KvmUnavailable(err)) => {
+                eprintln!("[worldfork-ttd] skipping live /dev/kvm multi-interval bc test ({err})");
+                return;
+            }
+            Err(err) => panic!("KvmEl1Target::from_program failed: {err}"),
+        };
+
+        let config = TtdConfig {
+            checkpoint_interval_steps: 0,
+            max_continue_steps: 500,
+            stop_on_cooperative_yield: false,
+            rewind_budget_ns: DEFAULT_REWIND_BUDGET_NS,
+        };
+        let mut engine = TtdEngine::new(target, config).expect("engine");
+
+        let page1_ipa = IPA_COW_RAM_BASE + PAGE_SIZE as u64;
+        let page2_ipa = IPA_COW_RAM_BASE + 2 * PAGE_SIZE as u64;
+        let page3_ipa = IPA_COW_RAM_BASE + 3 * PAGE_SIZE as u64;
+
+        // Run forward to final `brk #0` at 0x64 (Page 1 = 0x1166, Page 2 = 0x2222, Page 3 = 0x4444).
+        assert_eq!(engine.continue_forward().expect("fwd"), StopReply::SwBreak);
+        assert_eq!(read_u64(engine.target().arena(), page1_ipa), 0x1166);
+        assert_eq!(read_u64(engine.target().arena(), page2_ipa), 0x2222);
+        assert_eq!(read_u64(engine.target().arena(), page3_ipa), 0x4444);
+
+        // Insert Z3 read watchpoint on Page 1: pruning is disabled, so `bc` replays Phase 4
+        // (dirtying Page 3 = 0x4444 on KVM), finds no hit, rewinds into Phase 3, and hits `ldr` at 0x40.
+        engine
+            .insert_breakpoint(BreakpointKind::ReadWatch, page1_ipa, 8)
+            .expect("insert Z3");
+        let rev1 = engine.reverse_continue().expect("live KVM Z3 bc");
+        assert_eq!(
+            rev1,
+            StopReply::Watchpoint {
+                kind: WatchKind::Read,
+                addr: page1_ipa,
+            }
+        );
+        assert_eq!(
+            engine.target_mut().read_regs().expect("r1").pc,
+            IPA_COW_RAM_BASE + 0x40
+        );
+        let m1 = engine.last_rewind_metrics().expect("m1");
+        assert!(
+            m1.intervals_scanned >= 2,
+            "expected multi-interval scan across Phase 4 -> Phase 3: {m1:?}"
+        );
+        assert_eq!(read_u64(engine.target().arena(), page1_ipa), 0x1111);
+        assert_eq!(read_u64(engine.target().arena(), page2_ipa), 0x2222);
+        assert_eq!(
+            read_u64(engine.target().arena(), page3_ipa),
+            0,
+            "Page 3 dirtied during Phase 4 replay must be zero-scrubbed after multi-interval bc"
+        );
+
+        // Switch to Z1 hardware breakpoint in Phase 1 (`0x10`, before `str x5, [x10]`):
+        // `bc` replays Phase 2 (dirtying Page 2 = 0x2222 on KVM), finds no hit, rewinds to Phase 1.
+        assert!(engine.remove_breakpoint(BreakpointKind::ReadWatch, page1_ipa, 8));
+        engine
+            .insert_breakpoint(BreakpointKind::Hardware, IPA_COW_RAM_BASE + 0x10, 4)
+            .expect("insert Z1");
+        let rev2 = engine.reverse_continue().expect("live KVM Z1 bc");
+        assert_eq!(rev2, StopReply::HwBreak);
+        assert_eq!(
+            engine.target_mut().read_regs().expect("r2").pc,
+            IPA_COW_RAM_BASE + 0x10
+        );
+        let m2 = engine.last_rewind_metrics().expect("m2");
+        assert!(
+            m2.intervals_scanned >= 2,
+            "expected multi-interval scan across Phase 2 -> Phase 1: {m2:?}"
+        );
+        assert_eq!(read_u64(engine.target().arena(), page1_ipa), 0);
+        assert_eq!(
+            read_u64(engine.target().arena(), page2_ipa),
+            0,
+            "Page 2 dirtied during Phase 2 replay must be zero-scrubbed after multi-interval bc"
+        );
+        assert_eq!(read_u64(engine.target().arena(), page3_ipa), 0);
+    }
+
+    #[test]
+    fn rsp_session_rejects_oversized_read_memory_and_recovers_from_oversized_and_resync_frames() {
+        let program = multi_phase_ttd_program();
+        let target = SimEl1Target::from_program(16, &program).expect("sim target");
+        let engine = TtdEngine::new(target, TtdConfig::default()).expect("engine");
+        let mut session = GdbRspSession::new(engine);
+
+        assert_eq!(
+            session.feed_bytes(frame_packet("QStartNoAckMode").as_bytes()),
+            format!("+{}", frame_packet("OK")).into_bytes()
+        );
+
+        // 128 MiB `m` DoS request and `RSP_MAX_READ_MEMORY_LEN + 1` must both be rejected with E16.
+        assert_eq!(
+            session.feed_bytes(frame_packet("m40000000,8000000").as_bytes()),
+            frame_packet("E16").into_bytes()
+        );
+        let over_by_one = format!("m{:x},{:x}", IPA_COW_RAM_BASE, RSP_MAX_READ_MEMORY_LEN + 1);
+        assert_eq!(
+            session.feed_bytes(frame_packet(&over_by_one).as_bytes()),
+            frame_packet("E16").into_bytes()
+        );
+
+        // Exact maximum `RSP_MAX_READ_MEMORY_LEN` succeeds and stays within `RSP_MAX_PACKET_SIZE`.
+        let exact_max = format!("m{:x},{:x}", IPA_COW_RAM_BASE, RSP_MAX_READ_MEMORY_LEN);
+        let max_reply = session.feed_bytes(frame_packet(&exact_max).as_bytes());
+        assert_eq!(max_reply.len(), RSP_MAX_PACKET_SIZE);
+        assert!(!max_reply.starts_with(b"$E"));
+
+        // Oversized incomplete frame emits E16 and recovers cleanly on the subsequent packet.
+        let mut oversized_wire = vec![b'$'];
+        oversized_wire.resize(RSP_MAX_FRAME_BUFFER_SIZE + 8192, b'A');
+        oversized_wire.extend_from_slice(b"#00");
+        oversized_wire.extend_from_slice(frame_packet("qC").as_bytes());
+        assert_eq!(
+            session.feed_bytes(&oversized_wire),
+            format!("{}{}", frame_packet("E16"), frame_packet("QC1")).into_bytes()
+        );
+
+        // Stray noise + truncated `$` prefix resyncs cleanly to the newer `$` packet.
+        let mut resync_wire = b"stray_noise$truncated_frame".to_vec();
+        resync_wire.extend_from_slice(frame_packet("qC").as_bytes());
+        assert_eq!(
+            session.feed_bytes(&resync_wire),
+            frame_packet("QC1").into_bytes()
+        );
+    }
+
+    #[test]
+    fn live_kvm_m2_mmio_exit_rewind_drains_pending_mmio_deterministically() {
+        // 0x00F0_0000 is an unmapped 36-bit IPA triggering KVM_EXIT_MMIO (`ISV=1`, 8-byte store).
+        const MMIO_DOORBELL_IPA: u64 = 0x00F0_0000;
+        let program = vec![
+            insn_movz(5, 0x1234, 0),  // 0x00: x5 = 0x1234
+            insn_movz(4, 0x00f0, 1),  // 0x04: x4 = 0x00F0_0000
+            insn_str_uoff64(5, 4, 0), // 0x08: KVM_EXIT_MMIO (sets kernel vcpu->mmio_needed = 1)
+            insn_brk(0),              // 0x0c: brk #0
+        ];
+        let target = match KvmEl1Target::from_program(4, &program) {
+            Ok(t) => t,
+            Err(KvmTargetInitError::KvmUnavailable(err)) => {
+                eprintln!("[worldfork-ttd] skipping live /dev/kvm MMIO rewind test ({err})");
+                return;
+            }
+            Err(err) => panic!("KvmEl1Target::from_program failed: {err}"),
+        };
+
+        let config = TtdConfig {
+            checkpoint_interval_steps: 0,
+            max_continue_steps: 64,
+            stop_on_cooperative_yield: true,
+            rewind_budget_ns: DEFAULT_REWIND_BUDGET_NS,
+        };
+        let mut engine = TtdEngine::new(target, config).expect("engine");
+
+        // Run until MMIO exit leaves `vcpu->mmio_needed = 1`.
+        assert_eq!(
+            engine.continue_forward().expect("run to MMIO"),
+            StopReply::CooperativeYield {
+                func_id: MMIO_DOORBELL_IPA,
+            }
+        );
+
+        // Rewind to tick 0: `write_regs` MUST drain pending MMIO completion via `immediate_exit=1`.
+        let _ = engine.rewind_exact_to_tick(0).expect("rewind to tick 0");
+        assert_eq!(engine.current_tick(), 0);
+        assert_eq!(
+            engine.target_mut().read_regs().expect("regs0").pc,
+            IPA_COW_RAM_BASE
+        );
+
+        // Stepping 1 instruction forward must execute `0x00: movz x5, #0x1234` (NOT skip to 0x04!).
+        assert_eq!(
+            engine.step_forward().expect("step after MMIO rewind"),
+            StopReply::Trap
+        );
+        let regs1 = engine.target_mut().read_regs().expect("regs1");
+        assert_eq!(
+            regs1.pc,
+            IPA_COW_RAM_BASE + 4,
+            "restored PC must not skew by +4 from undrained KVM mmio_needed"
+        );
+        assert_eq!(
+            regs1.x[5], 0x1234,
+            "instruction at 0x00 must execute cleanly after MMIO rewind"
+        );
+    }
+
+    #[test]
+    fn z0_software_breakpoint_rejects_readonly_slab_while_z1_succeeds() {
+        use std::sync::Arc;
+        use cow_fork::{ArenaError, GuestMemoryArena, IPA_RO_WEIGHTS_BASE, ReadOnlyWeightSlab};
+
+        let mut arena = GuestMemoryArena::new(4 * PAGE_SIZE).expect("arena");
+        arena
+            .cow_ram_mut()
+            .write_bytes(0, &encode_insns_le(&[AARCH64_NOP_INSN, insn_brk(0)]))
+            .expect("write code");
+        let ro_slab = Arc::new(
+            ReadOnlyWeightSlab::from_bytes(&encode_insns_le(&[AARCH64_NOP_INSN; 4]))
+                .expect("ro slab"),
+        );
+        arena.attach_default_weights(ro_slab).expect("attach ro");
+
+        let regs = Arm64Regs::new_el1h(IPA_COW_RAM_BASE, IPA_COW_RAM_BASE + 2 * PAGE_SIZE as u64);
+        let target = SimEl1Target::new(arena, regs, HwDebugCaps::apple_m2_default());
+        let mut engine = TtdEngine::new(target, TtdConfig::default()).expect("engine");
+
+        // Z0 targeting KVM_MEM_READONLY slab must fail with ReadOnlyWriteFault (RSP E0e).
+        assert!(matches!(
+            engine.insert_breakpoint(BreakpointKind::Software, IPA_RO_WEIGHTS_BASE, 4),
+            Err(TtdError::Arena(ArenaError::ReadOnlyWriteFault {
+                guest_phys_addr
+            })) if guest_phys_addr == IPA_RO_WEIGHTS_BASE
+        ));
+        assert_eq!(
+            engine.handle_rsp_command(RspCommand::InsertBreakpoint {
+                kind: BreakpointKind::Software,
+                addr: IPA_RO_WEIGHTS_BASE,
+                len: 4,
+            }),
+            RspReply::Error(0x0e)
+        );
+
+        // Z1 hardware breakpoint on the same RO address succeeds cleanly (GDB fallback).
+        engine
+            .insert_breakpoint(BreakpointKind::Hardware, IPA_RO_WEIGHTS_BASE, 4)
+            .expect("Z1 on RO slab");
+
+        // Z0 on unmapped address fails with UnmappedGuestAddr; Z0 inside CoW RAM succeeds.
+        assert!(matches!(
+            engine.insert_breakpoint(BreakpointKind::Software, 0xdead_0000, 4),
+            Err(TtdError::Arena(ArenaError::UnmappedGuestAddr { .. }))
+        ));
+        engine
+            .insert_breakpoint(BreakpointKind::Software, IPA_COW_RAM_BASE, 4)
+            .expect("Z0 in CoW RAM");
+    }
+
+    #[test]
+    fn debugger_mutations_persist_across_forward_step_and_reverse_step_at_tip_mid_and_root() {
+        let program = vec![
+            insn_adr(10, PAGE_SIZE as i32), // 0x00 (tick 0 -> 1): x10 = Page 1 (0x4000_4000)
+            insn_movz(5, 0x1111, 0),        // 0x04 (tick 1 -> 2): x5 = 0x1111
+            insn_str_uoff64(5, 10, 0),      // 0x08 (tick 2 -> 3): Page 1 = 0x1111
+            insn_hvc(0),                    // 0x0c (tick 3 -> 4): HVC checkpoint #1 at tick 4
+            AARCH64_NOP_INSN,               // 0x10 (tick 4 -> 5)
+            AARCH64_NOP_INSN,               // 0x14 (tick 5 -> 6)
+            AARCH64_NOP_INSN,               // 0x18 (tick 6 -> 7)
+            insn_ldr_uoff64(6, 10, 0),      // 0x1c (tick 7 -> 8): x6 = *Page 1
+            insn_add_imm12(6, 6, 1),        // 0x20 (tick 8 -> 9): x6 += 1
+            AARCH64_NOP_INSN,               // 0x24 (tick 9 -> 10)
+            insn_brk(0),                    // 0x28: brk #0
+        ];
+        let target = SimEl1Target::from_program(16, &program).expect("sim target");
+        let engine = TtdEngine::new(
+            target,
+            TtdConfig {
+                checkpoint_interval_steps: 0,
+                ..TtdConfig::default()
+            },
+        )
+        .expect("engine");
+        let mut session = GdbRspSession::new(engine);
+        let page1_ipa = IPA_COW_RAM_BASE + PAGE_SIZE as u64;
+        let page2_ipa = IPA_COW_RAM_BASE + 2 * PAGE_SIZE as u64;
+
+        assert_eq!(
+            session.feed_bytes(frame_packet("QStartNoAckMode").as_bytes()),
+            format!("+{}", frame_packet("OK")).into_bytes()
+        );
+
+        // 1. Mutate register (P) and RAM (M) at root (tick == 0), step forward, reverse-step back.
+        let p9 = format!("P9={}", encode_hex(&0x1234_5678u64.to_le_bytes()));
+        let m_p2 = format!(
+            "M{:x},8:{}",
+            page2_ipa,
+            encode_hex(&0xAAAA_BBBBu64.to_le_bytes())
+        );
+        assert_eq!(
+            session.feed_bytes(frame_packet(&p9).as_bytes()),
+            frame_packet("OK").into_bytes()
+        );
+        assert_eq!(
+            session.feed_bytes(frame_packet(&m_p2).as_bytes()),
+            frame_packet("OK").into_bytes()
+        );
+        assert_eq!(session.engine().timeline().len(), 1);
+        assert_eq!(
+            session.engine().timeline().records()[0].reason,
+            CheckpointReason::TimelineBranch
+        );
+        assert_eq!(
+            session.feed_bytes(frame_packet("s").as_bytes()),
+            frame_packet("T05thread:01;").into_bytes()
+        );
+        assert_eq!(
+            session.feed_bytes(frame_packet("bs").as_bytes()),
+            frame_packet("T05thread:01;").into_bytes()
+        );
+        assert_eq!(session.engine().current_tick(), 0);
+        assert_eq!(
+            session.engine_mut().target_mut().read_regs().expect("r0").x[9],
+            0x1234_5678
+        );
+        assert_eq!(read_u64(session.engine().target().arena(), page2_ipa), 0xAAAA_BBBB);
+
+        // 2. Step forward to tip tick 6 (`current_tick == max_observed_tick == 6`, past HVC at 4),
+        //    mutate RAM (M) and register (P), step forward to tick 8, then `bs` back to tick 6.
+        for _ in 0..6 {
+            assert_eq!(
+                session.feed_bytes(frame_packet("s").as_bytes()),
+                frame_packet("T05thread:01;").into_bytes()
+            );
+        }
+        assert_eq!(session.engine().current_tick(), 6);
+        assert_eq!(session.engine().max_observed_tick(), 6);
+        assert_eq!(session.engine().timeline().latest().tick, 4);
+
+        let m_p1_tip = format!("M{:x},8:{}", page1_ipa, encode_hex(&0x7777u64.to_le_bytes()));
+        let p15 = format!("Pf={}", encode_hex(&0xCAFEu64.to_le_bytes()));
+        assert_eq!(
+            session.feed_bytes(frame_packet(&m_p1_tip).as_bytes()),
+            frame_packet("OK").into_bytes()
+        );
+        assert_eq!(
+            session.feed_bytes(frame_packet(&p15).as_bytes()),
+            frame_packet("OK").into_bytes()
+        );
+        assert_eq!(session.engine().timeline().latest().tick, 6);
+        assert_eq!(
+            session.engine().timeline().latest().reason,
+            CheckpointReason::TimelineBranch
+        );
+
+        // Step 6 -> 8 (`nop` at 0x18, `ldr x6, [x10]` at 0x1c -> x6 = 0x7777), then `bs` back to 6.
+        for _ in 0..2 {
+            assert_eq!(
+                session.feed_bytes(frame_packet("s").as_bytes()),
+                frame_packet("T05thread:01;").into_bytes()
+            );
+        }
+        assert_eq!(
+            session.engine_mut().target_mut().read_regs().expect("r8").x[6],
+            0x7777
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                session.feed_bytes(frame_packet("bs").as_bytes()),
+                frame_packet("T05thread:01;").into_bytes()
+            );
+        }
+        assert_eq!(session.engine().current_tick(), 6);
+        let r6 = session.engine_mut().target_mut().read_regs().expect("r6");
+        assert_eq!(r6.pc, IPA_COW_RAM_BASE + 0x18);
+        assert_eq!(r6.x[15], 0xCAFE);
+        assert_eq!(r6.x[6], 0);
+        assert_eq!(read_u64(session.engine().target().arena(), page1_ipa), 0x7777);
+
+        // 3. Continue to tick 10 (`brk #0`), rewind mid-timeline right onto HVC checkpoint tick 4,
+        //    mutate RAM (`X`) + regs (`G`), step forward, `bs` back -> mutations must persist!
+        assert_eq!(
+            session.feed_bytes(frame_packet("c").as_bytes()),
+            frame_packet("T05swbreak:;thread:01;").into_bytes()
+        );
+        assert_eq!(session.engine().current_tick(), 10);
+        let _ = session
+            .engine_mut()
+            .rewind_exact_to_tick(4)
+            .expect("rewind to HVC tick 4");
+        assert_eq!(session.engine().current_tick(), 4);
+        assert_eq!(session.engine().max_observed_tick(), 10);
+
+        let mut x_pkt = format!("X{:x},8:", page1_ipa).into_bytes();
+        x_pkt.extend_from_slice(&escape_rsp_binary(&0x3333u64.to_le_bytes()));
+        assert_eq!(
+            session.feed_bytes(&frame_packet_bytes(&x_pkt)),
+            frame_packet("OK").into_bytes()
+        );
+        let mut g_regs = session.engine_mut().target_mut().read_regs().expect("r4");
+        g_regs.x[14] = 0xBEEF;
+        let g_pkt = format!("G{}", encode_hex(&g_regs.to_gdb_g_bytes()));
+        assert_eq!(
+            session.feed_bytes(frame_packet(&g_pkt).as_bytes()),
+            frame_packet("OK").into_bytes()
+        );
+        assert_eq!(session.engine().max_observed_tick(), 4);
+        assert_eq!(
+            session.engine().timeline().latest().reason,
+            CheckpointReason::TimelineBranch
+        );
+
+        assert_eq!(
+            session.feed_bytes(frame_packet("s").as_bytes()),
+            frame_packet("T05thread:01;").into_bytes()
+        );
+        assert_eq!(
+            session.feed_bytes(frame_packet("bs").as_bytes()),
+            frame_packet("T05thread:01;").into_bytes()
+        );
+        assert_eq!(session.engine().current_tick(), 4);
+        assert_eq!(
+            session.engine_mut().target_mut().read_regs().expect("r4b").x[14],
+            0xBEEF
+        );
+        assert_eq!(read_u64(session.engine().target().arena(), page1_ipa), 0x3333);
+
+        // 4. `s <addr>` (`set_pc` mutation) jumping to `0x1c` (`ldr x6, [x10]`) must persist on `bs`.
+        let step_at_1c = format!("s{:x}", IPA_COW_RAM_BASE + 0x1c);
+        assert_eq!(
+            session.feed_bytes(frame_packet(&step_at_1c).as_bytes()),
+            frame_packet("T05thread:01;").into_bytes()
+        );
+        let r_after_jump = session.engine_mut().target_mut().read_regs().expect("rj");
+        assert_eq!(r_after_jump.pc, IPA_COW_RAM_BASE + 0x20);
+        assert_eq!(r_after_jump.x[6], 0x3333);
+
+        assert_eq!(
+            session.feed_bytes(frame_packet("bs").as_bytes()),
+            frame_packet("T05thread:01;").into_bytes()
+        );
+        let r_back = session.engine_mut().target_mut().read_regs().expect("rb");
+        assert_eq!(r_back.pc, IPA_COW_RAM_BASE + 0x1c);
+        assert_eq!(r_back.x[6], 0);
+        assert_eq!(r_back.x[14], 0xBEEF);
+        assert_eq!(read_u64(session.engine().target().arena(), page1_ipa), 0x3333);
+    }
+
+    #[test]
+    fn live_kvm_m2_mmio_checkpoint_records_post_mmio_pc_and_accurate_bs_bc_replay() {
+        // 0x00F0_0000 is an unmapped 36-bit IPA triggering KVM_EXIT_MMIO (`ISV=1`, 8-byte load).
+        const MMIO_DOORBELL_IPA: u64 = 0x00F0_0000;
+        let program = vec![
+            insn_movz(5, 0x1234, 0),  // 0x00 (tick 0 -> 1): x5 = 0x1234
+            insn_movz(4, 0x00f0, 1),  // 0x04 (tick 1 -> 2): x4 = 0x00F0_0000
+            insn_ldr_uoff64(5, 4, 0), // 0x08 (tick 2 -> 3): KVM_EXIT_MMIO load -> x5 = 0, PC = 0x0c
+            insn_movz(6, 0x2222, 0),  // 0x0c (tick 3 -> 4): x6 = 0x2222
+            insn_movz(7, 0x3333, 0),  // 0x10 (tick 4 -> 5): x7 = 0x3333
+            insn_movz(8, 0x4444, 0),  // 0x14 (tick 5 -> 6): x8 = 0x4444
+            insn_brk(0),              // 0x18 (tick 6): brk #0
+        ];
+        let target = match KvmEl1Target::from_program(4, &program) {
+            Ok(t) => t,
+            Err(KvmTargetInitError::KvmUnavailable(err)) => {
+                eprintln!("[worldfork-ttd] skipping live /dev/kvm MMIO checkpoint test ({err})");
+                return;
+            }
+            Err(err) => panic!("KvmEl1Target::from_program failed: {err}"),
+        };
+
+        let config = TtdConfig {
+            checkpoint_interval_steps: 0,
+            max_continue_steps: 64,
+            stop_on_cooperative_yield: true,
+            rewind_budget_ns: DEFAULT_REWIND_BUDGET_NS,
+        };
+        let mut engine = TtdEngine::new(target, config).expect("engine");
+
+        // 1. Run until MMIO load yield: `run_steps` must drain `vcpu->mmio_needed` BEFORE
+        //    capturing the checkpoint so PC == mmio_pc + 4 (0x0c) and x5 == 0 deterministically.
+        assert_eq!(
+            engine.continue_forward().expect("run to MMIO"),
+            StopReply::CooperativeYield {
+                func_id: MMIO_DOORBELL_IPA,
+            }
+        );
+        assert_eq!(engine.current_tick(), 3);
+        assert_eq!(engine.timeline().len(), 2);
+        let mmio_cp = engine.timeline().latest();
+        assert_eq!(mmio_cp.tick, 3);
+        assert_eq!(
+            mmio_cp.regs.pc,
+            IPA_COW_RAM_BASE + 0x0c,
+            "MMIO checkpoint must record post-completion PC == mmio_pc + 4"
+        );
+        assert_eq!(
+            mmio_cp.regs.x[5], 0,
+            "MMIO load must commit deterministic zeroed mmio.data before checkpoint capture"
+        );
+        let live_at_mmio = engine.target_mut().read_regs().expect("live regs");
+        assert_eq!(live_at_mmio.pc, IPA_COW_RAM_BASE + 0x0c);
+        assert_eq!(live_at_mmio.x[5], 0);
+
+        // 2. Continue to final `brk #0` at 0x18 (tick 6).
+        assert_eq!(
+            engine.continue_forward().expect("continue past MMIO to brk"),
+            StopReply::SwBreak
+        );
+        assert_eq!(engine.current_tick(), 6);
+        let regs_brk = engine.target_mut().read_regs().expect("regs at brk");
+        assert_eq!(regs_brk.pc, IPA_COW_RAM_BASE + 0x18);
+        assert_eq!(regs_brk.x[6], 0x2222);
+        assert_eq!(regs_brk.x[7], 0x3333);
+        assert_eq!(regs_brk.x[8], 0x4444);
+
+        // 3. `bc` targeting Z1 hardware breakpoint at `0x14` (`upper_tick - 1` = tick 5) MUST hit
+        //    accurately without a -1 instruction shift from the MMIO checkpoint.
+        engine
+            .insert_breakpoint(BreakpointKind::Hardware, IPA_COW_RAM_BASE + 0x14, 4)
+            .expect("insert Z1 at 0x14");
+        assert_eq!(engine.reverse_continue().expect("bc to 0x14"), StopReply::HwBreak);
+        assert_eq!(engine.current_tick(), 5);
+        let r5 = engine.target_mut().read_regs().expect("regs at tick 5");
+        assert_eq!(r5.pc, IPA_COW_RAM_BASE + 0x14);
+        assert_eq!(r5.x[6], 0x2222);
+        assert_eq!(r5.x[7], 0x3333);
+        assert_eq!(r5.x[8], 0);
+
+        // 4. `bs` across tick 5 -> 4 -> 3 (MMIO checkpoint) -> 2 (pre-MMIO instruction at 0x08).
+        assert_eq!(engine.reverse_step().expect("bs 5->4"), StopReply::Trap);
+        assert_eq!(engine.current_tick(), 4);
+        let r4 = engine.target_mut().read_regs().expect("regs at tick 4");
+        assert_eq!(r4.pc, IPA_COW_RAM_BASE + 0x10);
+        assert_eq!(r4.x[6], 0x2222);
+        assert_eq!(r4.x[7], 0);
+
+        assert_eq!(engine.reverse_step().expect("bs 4->3"), StopReply::Trap);
+        assert_eq!(engine.current_tick(), 3);
+        let r3 = engine.target_mut().read_regs().expect("regs at tick 3");
+        assert_eq!(r3.pc, IPA_COW_RAM_BASE + 0x0c);
+        assert_eq!(r3.x[5], 0);
+        assert_eq!(r3.x[6], 0);
+
+        assert_eq!(engine.reverse_step().expect("bs 3->2"), StopReply::Trap);
+        assert_eq!(engine.current_tick(), 2);
+        let r2 = engine.target_mut().read_regs().expect("regs at tick 2");
+        assert_eq!(r2.pc, IPA_COW_RAM_BASE + 0x08);
+        assert_eq!(r2.x[5], 0x1234);
+    }
+
+    #[test]
+    fn memory_write_rejects_non_quiescent_amx_before_mutating_ram_or_max_tick() {
+        let program = vec![
+            insn_adr(10, PAGE_SIZE as i32), // 0x00 (tick 0 -> 1): x10 = Page 1
+            insn_movz(5, 0x1111, 0),        // 0x04 (tick 1 -> 2): x5 = 0x1111
+            insn_str_uoff64(5, 10, 0),      // 0x08 (tick 2 -> 3): Page 1 = 0x1111
+            kvm_m2::AMX_SET_INSN,           // 0x0c (tick 3 -> 4): AMX active (bit 0 = 1)
+            AARCH64_NOP_INSN,               // 0x10 (tick 4 -> 5)
+            AMX_CLR_INSN,                   // 0x14 (tick 5 -> 6): AMX quiescent (bit 0 = 0)
+            insn_hvc(0),                    // 0x18 (tick 6 -> 7): cooperative checkpoint
+            insn_brk(0),                    // 0x1c (tick 7)
+        ];
+        let target = SimEl1Target::from_program(16, &program).expect("sim");
+        let mut engine = TtdEngine::new(
+            target,
+            TtdConfig {
+                checkpoint_interval_steps: 0,
+                ..TtdConfig::default()
+            },
+        )
+        .expect("engine");
+        let page1_ipa = IPA_COW_RAM_BASE + PAGE_SIZE as u64;
+
+        assert_eq!(engine.continue_forward().expect("run to brk"), StopReply::SwBreak);
+        assert_eq!(engine.max_observed_tick(), 7);
+        assert_eq!(engine.timeline().len(), 2);
+        assert_eq!(read_u64(engine.target().arena(), page1_ipa), 0x1111);
+
+        // Rewind to tick 4 where AMX is active (`AMX_STATE_T & 1 == 1`).
+        let _ = engine.rewind_exact_to_tick(4).expect("rewind to tick 4");
+        assert!(!engine.target_mut().read_regs().expect("regs").is_amx_quiescent());
+
+        // Both M (hex) and X (binary) writes MUST fail with E05 without mutating RAM or max_observed_tick.
+        assert_eq!(
+            engine.handle_rsp_command(RspCommand::WriteMemoryHex {
+                addr: page1_ipa,
+                data: 0xDEAD_BEEFu64.to_le_bytes().to_vec(),
+            }),
+            RspReply::Error(0x05)
+        );
+        assert_eq!(read_u64(engine.target().arena(), page1_ipa), 0x1111);
+        assert_eq!(engine.max_observed_tick(), 7);
+        assert_eq!(engine.timeline().len(), 2);
+
+        assert_eq!(
+            engine.handle_rsp_command(RspCommand::WriteMemoryBinary {
+                addr: page1_ipa,
+                data: 0xCAFE_BABEu64.to_le_bytes().to_vec(),
+            }),
+            RspReply::Error(0x05)
+        );
+        assert_eq!(read_u64(engine.target().arena(), page1_ipa), 0x1111);
+        assert_eq!(engine.max_observed_tick(), 7);
+        assert_eq!(engine.timeline().len(), 2);
+    }
+
+    #[test]
+    fn rsp_session_bounds_nak_bursts_and_caps_monitor_timeline_wire_reply() {
+        // 1. NAK burst bounding in ACK mode and complete suppression in NoAck mode.
+        let program = multi_phase_ttd_program();
+        let target = SimEl1Target::from_program(16, &program).expect("sim");
+        let engine = TtdEngine::new(target, TtdConfig::default()).expect("engine");
+        let mut session = GdbRspSession::new(engine);
+
+        let exact_max = format!("m{:x},{:x}", IPA_COW_RAM_BASE, RSP_MAX_READ_MEMORY_LEN);
+        let max_ack_reply = session.feed_bytes(frame_packet(&exact_max).as_bytes());
+        assert_eq!(max_ack_reply.len(), 1 + RSP_MAX_PACKET_SIZE);
+        let expected_wire = &max_ack_reply[1..];
+
+        // A 4,096-byte '-' burst in ACK mode must coalesce to at most ONE retransmission.
+        let nak_burst = vec![b'-'; 4096];
+        let retransmit = session.feed_bytes(&nak_burst);
+        assert_eq!(retransmit, expected_wire);
+
+        // Subsequent single-byte NAKs stop completely after MAX_NAK_RETRANSMITS (8 total).
+        let mut extra_emits = 0usize;
+        for _ in 0..20 {
+            let out = session.feed_bytes(b"-");
+            if !out.is_empty() {
+                assert_eq!(out, expected_wire);
+                extra_emits += 1;
+            }
+        }
+        assert_eq!(extra_emits, 7);
+
+        // Receiving '+' Ack clears `last_reply_wire`, so a following '-' emits 0 bytes.
+        let _ = session.feed_bytes(frame_packet("qAttached").as_bytes());
+        assert!(session.feed_bytes(b"+").is_empty());
+        assert!(session.feed_bytes(b"-").is_empty());
+
+        // Switching to NoAck mode clears `last_reply_wire` and ignores 4,096-byte '-' bursts.
+        assert_eq!(
+            session.feed_bytes(frame_packet("QStartNoAckMode").as_bytes()),
+            format!("+{}", frame_packet("OK")).into_bytes()
+        );
+        let _ = session.feed_bytes(frame_packet(&exact_max).as_bytes());
+        assert!(session.feed_bytes(&nak_burst).is_empty());
+
+        // 2. `monitor timeline` output must stay within `RSP_MAX_PACKET_SIZE` even with 300+ checkpoints.
+        let mut nop_prog = vec![AARCH64_NOP_INSN; 300];
+        nop_prog.push(insn_brk(0));
+        let target2 = SimEl1Target::from_program(16, &nop_prog).expect("sim2");
+        let mut engine2 = TtdEngine::new(
+            target2,
+            TtdConfig {
+                checkpoint_interval_steps: 1,
+                max_continue_steps: 500,
+                ..TtdConfig::default()
+            },
+        )
+        .expect("engine2");
+        assert_eq!(engine2.continue_forward().expect("run 300"), StopReply::SwBreak);
+        assert_eq!(engine2.timeline().len(), 301);
+
+        let mut sess2 = GdbRspSession::new(engine2);
+        let _ = sess2.feed_bytes(frame_packet("QStartNoAckMode").as_bytes());
+        let cmd = format!("qRcmd,{}", encode_hex(b"timeline"));
+        let wire = sess2.feed_bytes(frame_packet(&cmd).as_bytes());
+        assert!(
+            wire.len() <= RSP_MAX_PACKET_SIZE,
+            "monitor timeline wire reply {} exceeded RSP_MAX_PACKET_SIZE {}",
+            wire.len(),
+            RSP_MAX_PACKET_SIZE
+        );
+        let body_hex = core::str::from_utf8(&wire[1..wire.len() - 3]).expect("ascii hex");
+        let decoded = String::from_utf8(decode_hex(body_hex).expect("hex decode")).expect("utf8");
+        assert!(decoded.contains("checkpoints=301"));
+        assert!(decoded.contains("older checkpoints omitted"));
+    }
+
+    #[test]
+    fn rsp_session_preserves_pipelined_packets_near_32kib_frame_cap() {
+        let program = multi_phase_ttd_program();
+        let target = SimEl1Target::from_program(16, &program).expect("sim");
+        let engine = TtdEngine::new(target, TtdConfig::default()).expect("engine");
+        let mut session = GdbRspSession::new(engine);
+        let _ = session.feed_bytes(frame_packet("QStartNoAckMode").as_bytes());
+
+        // Build a valid `qSupported:<padding>` packet filling exact `RSP_MAX_FRAME_BUFFER_SIZE`.
+        let prefix = "qSupported:";
+        let mut payload = String::with_capacity(RSP_MAX_FRAME_BUFFER_SIZE - 4);
+        payload.push_str(prefix);
+        while payload.len() < RSP_MAX_FRAME_BUFFER_SIZE - 4 {
+            payload.push('a');
+        }
+        let full_pkt = frame_packet_bytes(payload.as_bytes());
+        assert_eq!(full_pkt.len(), RSP_MAX_FRAME_BUFFER_SIZE);
+
+        // Split right after `#` (avail == 2), then deliver checksum + pipelined `$qC#b4`.
+        let split_at = full_pkt.len() - 2;
+        assert!(session.feed_bytes(&full_pkt[..split_at]).is_empty());
+
+        let mut chunk2 = full_pkt[split_at..].to_vec();
+        chunk2.extend_from_slice(frame_packet("qC").as_bytes());
+        let expected = format!(
+            "{}{}",
+            frame_packet(RSP_SUPPORTED_FEATURES),
+            frame_packet("QC1")
+        )
+        .into_bytes();
+        assert_eq!(session.feed_bytes(&chunk2), expected);
+    }
+
+    #[test]
+    fn repeated_gdb_memory_writes_do_not_leak_snapshot_nodes_or_bytes() {
+        let program = multi_phase_ttd_program();
+        let target = SimEl1Target::from_program(16, &program).expect("sim");
+        let engine = TtdEngine::new(target, TtdConfig::default()).expect("engine");
+        let mut session = GdbRspSession::new(engine);
+        let _ = session.feed_bytes(frame_packet("QStartNoAckMode").as_bytes());
+
+        let page1_ipa = IPA_COW_RAM_BASE + PAGE_SIZE as u64;
+        let pkt = frame_packet(&format!("X{:x},1:A", page1_ipa)).into_bytes();
+        for _ in 0..600 {
+            assert_eq!(session.feed_bytes(&pkt), frame_packet("OK").into_bytes());
+        }
+        assert_eq!(session.engine().timeline().snapshot_tree().len(), 2);
+        assert_eq!(
+            session.engine().timeline().snapshot_tree().total_delta_bytes(),
+            PAGE_SIZE
+        );
     }
 }

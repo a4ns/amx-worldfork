@@ -149,12 +149,44 @@ fn words_from_le_bytes<const N: usize>(bytes: &[u8]) -> [u32; N] {
     words
 }
 
+#[inline]
+fn zeroize_u8_slice(buf: &mut [u8]) {
+    for slot in buf {
+        // SAFETY: `slot` is a valid, aligned, uniquely borrowed `&mut u8`.
+        unsafe { core::ptr::write_volatile(slot, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+#[inline]
+fn zeroize_u32_slice(buf: &mut [u32]) {
+    for slot in buf {
+        // SAFETY: `slot` is a valid, aligned, uniquely borrowed `&mut u32`.
+        unsafe { core::ptr::write_volatile(slot, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 struct Output {
     input_chaining_value: [u32; 8],
     block_words: [u32; 16],
     counter: u64,
     block_len: u32,
     flags: u32,
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        zeroize_u32_slice(&mut self.input_chaining_value);
+        zeroize_u32_slice(&mut self.block_words);
+        // SAFETY: Unique mutable references to plain integer fields.
+        unsafe {
+            core::ptr::write_volatile(&mut self.counter, 0);
+            core::ptr::write_volatile(&mut self.block_len, 0);
+            core::ptr::write_volatile(&mut self.flags, 0);
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Output {
@@ -256,6 +288,25 @@ impl ChunkState {
             flags: self.flags | self.start_flag() | CHUNK_END,
         }
     }
+
+    fn zeroize(&mut self) {
+        zeroize_u32_slice(&mut self.chaining_value);
+        zeroize_u8_slice(&mut self.block);
+        // SAFETY: Unique mutable references to plain integer fields.
+        unsafe {
+            core::ptr::write_volatile(&mut self.chunk_counter, 0);
+            core::ptr::write_volatile(&mut self.block_len, 0);
+            core::ptr::write_volatile(&mut self.blocks_compressed, 0);
+            core::ptr::write_volatile(&mut self.flags, 0);
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for ChunkState {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 fn parent_output(
@@ -293,6 +344,28 @@ pub struct Hasher {
     cv_stack: [[u32; 8]; 54],
     cv_stack_len: u8,
     flags: u32,
+}
+
+impl Hasher {
+    fn zeroize(&mut self) {
+        self.chunk_state.zeroize();
+        zeroize_u32_slice(&mut self.key_words);
+        for cv in &mut self.cv_stack {
+            zeroize_u32_slice(cv);
+        }
+        // SAFETY: Unique mutable references to plain integer fields.
+        unsafe {
+            core::ptr::write_volatile(&mut self.cv_stack_len, 0);
+            core::ptr::write_volatile(&mut self.flags, 0);
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for Hasher {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 impl Default for Hasher {
@@ -550,5 +623,32 @@ mod tests {
         assert_eq!(&xof96[..32], &std32[..]);
         assert_ne!(&xof96[32..64], &std32[..]);
         assert_ne!(&xof96[64..96], &xof96[32..64]);
+    }
+
+    #[test]
+    fn keyed_hasher_zeroizes_key_chunk_state_and_cv_stack_on_drop() {
+        let secret_key = *b"super-secret-touchid-32b-mackey!";
+        let mut h = Hasher::new_keyed(&secret_key);
+        // Absorb > 2 chunks plus a partial block so key_words, chunk_state.block,
+        // chunk_state.chaining_value, and cv_stack are all populated with non-zero state.
+        h.update(&test_input(2 * CHUNK_LEN + 37));
+        assert_ne!(h.key_words, [0u32; 8]);
+        assert_ne!(h.chunk_state.chaining_value, [0u32; 8]);
+        assert_ne!(h.chunk_state.block, [0u8; BLOCK_LEN]);
+        assert!(h.cv_stack_len > 0);
+        assert_ne!(h.cv_stack[0], [0u32; 8]);
+
+        // Exercise the exact zeroization routine invoked by `Drop::drop`.
+        h.zeroize();
+        assert_eq!(h.key_words, [0u32; 8]);
+        assert_eq!(h.chunk_state.chaining_value, [0u32; 8]);
+        assert_eq!(h.chunk_state.block, [0u8; BLOCK_LEN]);
+        assert_eq!(h.chunk_state.chunk_counter, 0);
+        assert_eq!(h.chunk_state.block_len, 0);
+        assert_eq!(h.chunk_state.blocks_compressed, 0);
+        assert_eq!(h.chunk_state.flags, 0);
+        assert!(h.cv_stack.iter().all(|cv| *cv == [0u32; 8]));
+        assert_eq!(h.cv_stack_len, 0);
+        assert_eq!(h.flags, 0);
     }
 }

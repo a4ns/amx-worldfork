@@ -205,6 +205,11 @@ impl CheckpointTimeline {
         &self.tree
     }
 
+    /// Configures the underlying [`SnapshotTree`]'s node-count and cumulative delta-byte caps.
+    pub fn set_snapshot_limits(&mut self, max_nodes: usize, max_total_delta_bytes: usize) {
+        self.tree.set_limits(max_nodes, max_total_delta_bytes);
+    }
+
     /// Currently materialized [`SnapshotId`] inside the live guest arena.
     #[inline]
     #[must_use]
@@ -274,6 +279,36 @@ impl CheckpointTimeline {
         &self.records[self.latest_index_at_or_before(tick)]
     }
 
+    /// Compute the symmetric-difference dirty-page bitmap between two snapshot nodes in `self.tree`.
+    fn snapshot_diff_bitmap(
+        &self,
+        a: SnapshotId,
+        b: SnapshotId,
+    ) -> Result<DirtyBitmap, CheckpointError> {
+        let mut diff = DirtyBitmap::new();
+        if a != b {
+            let lca = self.tree.lca(a, b)?;
+            let mut cur = a;
+            while cur != lca {
+                diff.union_with(self.tree.dirty_since_parent(cur)?);
+                let Some(p) = self.tree.meta(cur)?.parent else {
+                    break;
+                };
+                cur = p;
+            }
+            let mut tgt = b;
+            while tgt != lca {
+                diff.union_with(self.tree.dirty_since_parent(tgt)?);
+                let Some(p) = self.tree.meta(tgt)?.parent else {
+                    break;
+                };
+                tgt = p;
+            }
+        }
+        diff.mask_to_pages(self.tree.page_count());
+        Ok(diff)
+    }
+
     /// Capture an incremental CoW checkpoint at `tick`, copying ONLY dirty `16 KiB` pages
     /// recorded in `arena.cow_ram().dirty_bitmap()` and enforcing AMX quiescence.
     ///
@@ -303,7 +338,9 @@ impl CheckpointTimeline {
             return Ok(self.latest().id);
         }
 
+        let prev_snap = self.latest().snapshot_id;
         let mut dirty_since_prev = *arena.cow_ram().dirty_bitmap();
+        dirty_since_prev.union_with(&self.snapshot_diff_bitmap(prev_snap, self.active_snapshot)?);
         dirty_since_prev.mask_to_pages(self.tree.page_count());
 
         let parent_snap = self.active_snapshot;
@@ -318,6 +355,100 @@ impl CheckpointTimeline {
             regs,
             dirty_since_prev,
             reason,
+        });
+        self.active_snapshot = new_snap;
+        Ok(id)
+    }
+
+    /// Truncate all timeline records at `record.tick >= tick` (replacing the root checkpoint when
+    /// `tick == 0`) and capture a fresh [`CheckpointReason::TimelineBranch`] checkpoint at `tick`.
+    ///
+    /// Rebases the delta directly onto the surviving predecessor snapshot (or root when
+    /// `tick == 0`) using `arena.dirty_bitmap | diff(parent_snap, active_snapshot)`, then prunes
+    /// unreachable truncated/replaced nodes from `self.tree` so repeated mutations never leak
+    /// orphaned `SnapshotNode`s or `page_bytes`.
+    pub fn capture_branch(
+        &mut self,
+        arena: &mut GuestMemoryArena,
+        tick: u64,
+        regs: Arm64Regs,
+    ) -> Result<CheckpointId, CheckpointError> {
+        if !regs.is_amx_quiescent() {
+            return Err(CheckpointError::AmxNotQuiescent {
+                amx_state_t: regs.amx_state_t,
+            });
+        }
+
+        if arena.cow_ram().len() != self.tree.ram_size() {
+            return Err(SnapshotError::ArenaSizeMismatch {
+                expected: self.tree.ram_size(),
+                actual: arena.cow_ram().len(),
+            }
+            .into());
+        }
+
+        let keep = self.records.partition_point(|r| r.tick < tick);
+        let prev_snap = if keep > 0 {
+            Some(self.records[keep - 1].snapshot_id)
+        } else {
+            None
+        };
+        let parent_snap = prev_snap.unwrap_or_else(|| self.tree.root());
+
+        let mut delta_from_parent = *arena.cow_ram().dirty_bitmap();
+        delta_from_parent
+            .union_with(&self.snapshot_diff_bitmap(parent_snap, self.active_snapshot)?);
+        delta_from_parent.mask_to_pages(self.tree.page_count());
+
+        let dirty_since_prev = if prev_snap.is_some() {
+            delta_from_parent
+        } else {
+            DirtyBitmap::new()
+        };
+
+        // Pre-flight node-count and cumulative delta-byte caps against the post-compaction
+        // footprint BEFORE mutating `self.tree` or `self.records`, so failures leave state intact.
+        let keep_snaps: Vec<SnapshotId> = self.records[..keep]
+            .iter()
+            .map(|r| r.snapshot_id)
+            .collect();
+        let (kept_nodes, kept_delta_bytes) = self.tree.retained_footprint(&keep_snaps)?;
+        let new_delta_bytes = delta_from_parent
+            .count_dirty()
+            .checked_shl(PAGE_SHIFT as u32)
+            .ok_or(SnapshotError::SnapshotLimitExceeded)?;
+        let projected_bytes = kept_delta_bytes
+            .checked_add(new_delta_bytes)
+            .ok_or(SnapshotError::SnapshotLimitExceeded)?;
+        if kept_nodes >= self.tree.max_nodes()
+            || projected_bytes > self.tree.max_total_delta_bytes()
+        {
+            return Err(SnapshotError::SnapshotLimitExceeded.into());
+        }
+
+        let remap = self.tree.compact_reachable(&keep_snaps)?;
+        for rec in &mut self.records[..keep] {
+            rec.snapshot_id = remap[rec.snapshot_id.0 as usize]
+                .expect("retained timeline record snapshot must survive compaction");
+        }
+        let remapped_parent = remap[parent_snap.0 as usize]
+            .expect("branch parent snapshot must survive compaction");
+
+        let new_snap =
+            self.tree
+                .capture_delta_with_bitmap(remapped_parent, arena, &delta_from_parent)?;
+
+        self.records.truncate(keep);
+        let id = CheckpointId(self.next_id);
+        self.next_id = self.next_id.saturating_add(1);
+
+        self.records.push(CheckpointRecord {
+            id,
+            tick,
+            snapshot_id: new_snap,
+            regs,
+            dirty_since_prev,
+            reason: CheckpointReason::TimelineBranch,
         });
         self.active_snapshot = new_snap;
         Ok(id)
@@ -340,25 +471,7 @@ impl CheckpointTimeline {
         // Compute the superset of pages that will be touched in `arena` so KVM backends
         // know which pages need `KVM_CLEAR_DIRTY_LOG` re-arming.
         let mut restored_pages = *arena.cow_ram().dirty_bitmap();
-        if self.active_snapshot != target_snap {
-            let lca = self.tree.lca(self.active_snapshot, target_snap)?;
-            let mut cur = self.active_snapshot;
-            while cur != lca {
-                restored_pages.union_with(self.tree.dirty_since_parent(cur)?);
-                let Some(p) = self.tree.meta(cur)?.parent else {
-                    break;
-                };
-                cur = p;
-            }
-            let mut tgt = target_snap;
-            while tgt != lca {
-                restored_pages.union_with(self.tree.dirty_since_parent(tgt)?);
-                let Some(p) = self.tree.meta(tgt)?.parent else {
-                    break;
-                };
-                tgt = p;
-            }
-        }
+        restored_pages.union_with(&self.snapshot_diff_bitmap(self.active_snapshot, target_snap)?);
         restored_pages.mask_to_pages(self.tree.page_count());
 
         let stats = self
@@ -385,22 +498,12 @@ impl CheckpointTimeline {
     /// Discard all timeline records strictly newer than `tick` (used when the debugger mutates
     /// guest registers or memory while positioned in the past, starting a new history branch).
     ///
-    /// Underlying `SnapshotTree` nodes remain intact for branching; only the active linear
-    /// timeline vector is truncated.
+    /// Underlying `SnapshotTree` nodes and `self.active_snapshot` remain intact so `arena`'s
+    /// live dirty bitmap stays reconciled with its true snapshot baseline across subsequent
+    /// captures or rewinds.
     pub fn truncate_after_tick(&mut self, tick: u64) {
         let keep = self.records.partition_point(|r| r.tick <= tick).max(1);
         self.records.truncate(keep);
-        if let Some(last) = self.records.last() {
-            // Ensure subsequent captures parent off the newest surviving checkpoint if active
-            // snapshot was previously ahead of it.
-            let active_still_present = self
-                .records
-                .iter()
-                .any(|r| r.snapshot_id == self.active_snapshot);
-            if !active_still_present {
-                self.active_snapshot = last.snapshot_id;
-            }
-        }
     }
 }
 
@@ -611,5 +714,250 @@ mod tests {
             PAGES * PAGE_SIZE,
         );
         assert!(bypass_oob);
+    }
+
+    #[test]
+    fn truncate_after_tick_without_rewind_preserves_active_snapshot_and_ram_fidelity() {
+        const PAGES: usize = 16;
+        let mut arena = GuestMemoryArena::new(PAGES * PAGE_SIZE).expect("arena");
+        let regs0 = Arm64Regs::new_el1h(IPA_COW_RAM_BASE, IPA_COW_RAM_BASE + 2 * PAGE_SIZE as u64);
+        let mut tl = CheckpointTimeline::new(&mut arena, regs0).expect("tl");
+
+        // cp1 at tick 10: dirty Page 1 = 0x1111.
+        arena
+            .cow_ram_mut()
+            .write_bytes(PAGE_SIZE, &0x1111u64.to_le_bytes())
+            .expect("p1");
+        let cp1 = tl
+            .capture(&mut arena, 10, regs0, CheckpointReason::CooperativeYield)
+            .expect("cp1");
+
+        // cp2 at tick 20: dirty Page 2 = 0x2222.
+        arena
+            .cow_ram_mut()
+            .write_bytes(2 * PAGE_SIZE, &0x2222u64.to_le_bytes())
+            .expect("p2");
+        let cp2 = tl
+            .capture(&mut arena, 20, regs0, CheckpointReason::PeriodicInterval)
+            .expect("cp2");
+        let cp2_snap = tl.get(cp2).expect("cp2 rec").snapshot_id;
+
+        // Truncate directly after tick 10 WITHOUT rewinding first: active_snapshot must stay at
+        // cp2_snap so Page 2's divergence from cp1 is not silently lost.
+        tl.truncate_after_tick(10);
+        assert_eq!(tl.len(), 2);
+        assert_eq!(tl.active_snapshot(), cp2_snap);
+
+        // Dirty Page 3 = 0x3333 and capture a new checkpoint at tick 15.
+        arena
+            .cow_ram_mut()
+            .write_bytes(3 * PAGE_SIZE, &0x3333u64.to_le_bytes())
+            .expect("p3");
+        let cp_new = tl
+            .capture(&mut arena, 15, regs0, CheckpointReason::TimelineBranch)
+            .expect("cp_new");
+        let rec_new = tl.get(cp_new).expect("rec_new");
+        assert!(rec_new.dirty_since_prev.is_set(2));
+        assert!(rec_new.dirty_since_prev.is_set(3));
+
+        // Rewind to cp1: BOTH Page 2 and Page 3 must be zero-scrubbed, Page 1 intact.
+        let _ = tl.rewind_to_id(&mut arena, cp1).expect("rewind cp1");
+        assert_eq!(
+            arena.cow_ram().read_bytes(PAGE_SIZE, 8).expect("r1"),
+            0x1111u64.to_le_bytes().as_slice()
+        );
+        assert_eq!(
+            arena.cow_ram().read_bytes(2 * PAGE_SIZE, 8).expect("r2"),
+            0u64.to_le_bytes().as_slice()
+        );
+        assert_eq!(
+            arena.cow_ram().read_bytes(3 * PAGE_SIZE, 8).expect("r3"),
+            0u64.to_le_bytes().as_slice()
+        );
+
+        // Rewind forward to cp_new: Page 1, Page 2, and Page 3 must all match byte-for-byte.
+        let _ = tl.rewind_to_id(&mut arena, cp_new).expect("rewind cp_new");
+        assert_eq!(
+            arena.cow_ram().read_bytes(PAGE_SIZE, 8).expect("r1"),
+            0x1111u64.to_le_bytes().as_slice()
+        );
+        assert_eq!(
+            arena.cow_ram().read_bytes(2 * PAGE_SIZE, 8).expect("r2"),
+            0x2222u64.to_le_bytes().as_slice()
+        );
+        assert_eq!(
+            arena.cow_ram().read_bytes(3 * PAGE_SIZE, 8).expect("r3"),
+            0x3333u64.to_le_bytes().as_slice()
+        );
+    }
+
+    #[test]
+    fn capture_branch_replaces_same_tick_and_root_checkpoints_cleanly() {
+        const PAGES: usize = 16;
+        let mut arena = GuestMemoryArena::new(PAGES * PAGE_SIZE).expect("arena");
+        arena
+            .cow_ram_mut()
+            .write_bytes(0, &0xDEAD_BEEFu64.to_le_bytes())
+            .expect("seed base page 0");
+        let regs0 = Arm64Regs::new_el1h(IPA_COW_RAM_BASE, IPA_COW_RAM_BASE + 2 * PAGE_SIZE as u64);
+        let mut tl = CheckpointTimeline::new(&mut arena, regs0).expect("tl");
+
+        arena
+            .cow_ram_mut()
+            .write_bytes(PAGE_SIZE, &0x1111u64.to_le_bytes())
+            .expect("p1");
+        let mut regs1 = regs0;
+        regs1.x[5] = 0x1111;
+        let cp1 = tl
+            .capture(&mut arena, 10, regs1, CheckpointReason::CooperativeYield)
+            .expect("cp1");
+
+        arena
+            .cow_ram_mut()
+            .write_bytes(2 * PAGE_SIZE, &0x2222u64.to_le_bytes())
+            .expect("p2");
+        let _ = tl
+            .capture(&mut arena, 20, regs1, CheckpointReason::PeriodicInterval)
+            .expect("cp2");
+
+        // Rewind to cp1 (tick 10), mutate Page 1 and x5, capture branch replacing tick 10.
+        let _ = tl.rewind_to_id(&mut arena, cp1).expect("rw cp1");
+        arena
+            .cow_ram_mut()
+            .write_bytes(PAGE_SIZE, &0x9999u64.to_le_bytes())
+            .expect("mutate p1");
+        let mut regs1_mut = regs1;
+        regs1_mut.x[5] = 0x9999;
+        let br10 = tl
+            .capture_branch(&mut arena, 10, regs1_mut)
+            .expect("branch at 10");
+        assert_eq!(tl.len(), 2);
+        assert_eq!(tl.latest().id, br10);
+        assert_eq!(tl.latest().tick, 10);
+        assert_eq!(tl.latest().reason, CheckpointReason::TimelineBranch);
+        assert!(tl.latest().dirty_since_prev.is_set(1));
+
+        // Step forward (dirty Page 4) and rewind back to br10: mutation must persist.
+        arena
+            .cow_ram_mut()
+            .write_bytes(4 * PAGE_SIZE, &0x4444u64.to_le_bytes())
+            .expect("p4");
+        let _ = tl
+            .capture(&mut arena, 15, regs1_mut, CheckpointReason::Manual)
+            .expect("cp15");
+        let (restored_r10, _, _) = tl.rewind_to_id(&mut arena, br10).expect("rw br10");
+        assert_eq!(restored_r10.x[5], 0x9999);
+        assert_eq!(
+            arena.cow_ram().read_bytes(PAGE_SIZE, 8).expect("p1"),
+            0x9999u64.to_le_bytes().as_slice()
+        );
+        assert_eq!(
+            arena.cow_ram().read_bytes(4 * PAGE_SIZE, 8).expect("p4"),
+            0u64.to_le_bytes().as_slice()
+        );
+
+        // Rewind to root (index 0), mutate Page 1 and x0, replace root via capture_branch(0).
+        let _ = tl.rewind_to_index(&mut arena, 0).expect("rw root");
+        arena
+            .cow_ram_mut()
+            .write_bytes(PAGE_SIZE, &0x5555u64.to_le_bytes())
+            .expect("mutate root p1");
+        let mut regs0_mut = regs0;
+        regs0_mut.x[0] = 0x5555;
+        let br0 = tl
+            .capture_branch(&mut arena, 0, regs0_mut)
+            .expect("branch at 0");
+        assert_eq!(tl.len(), 1);
+        assert_eq!(tl.records()[0].id, br0);
+        assert_eq!(tl.records()[0].tick, 0);
+        assert_eq!(tl.records()[0].reason, CheckpointReason::TimelineBranch);
+
+        // Dirty Page 0 and Page 3, then rewind to index 0: golden Page 0 AND mutated Page 1 survive!
+        arena
+            .cow_ram_mut()
+            .write_bytes(0, &0xBAD0_BAD0u64.to_le_bytes())
+            .expect("clobber p0");
+        arena
+            .cow_ram_mut()
+            .write_bytes(3 * PAGE_SIZE, &0x3333u64.to_le_bytes())
+            .expect("dirty p3");
+        let (restored_r0, _, _) = tl.rewind_to_index(&mut arena, 0).expect("rw br0");
+        assert_eq!(restored_r0.x[0], 0x5555);
+        assert_eq!(
+            arena.cow_ram().read_bytes(0, 8).expect("p0"),
+            0xDEAD_BEEFu64.to_le_bytes().as_slice()
+        );
+        assert_eq!(
+            arena.cow_ram().read_bytes(PAGE_SIZE, 8).expect("p1"),
+            0x5555u64.to_le_bytes().as_slice()
+        );
+        assert_eq!(
+            arena.cow_ram().read_bytes(3 * PAGE_SIZE, 8).expect("p3"),
+            0u64.to_le_bytes().as_slice()
+        );
+    }
+
+    #[test]
+    fn repeated_capture_branch_compacts_orphans_and_fails_closed_on_snapshot_limit() {
+        const PAGES: usize = 16;
+        let mut arena = GuestMemoryArena::new(PAGES * PAGE_SIZE).expect("arena");
+        let regs0 = Arm64Regs::new_el1h(IPA_COW_RAM_BASE, IPA_COW_RAM_BASE + 2 * PAGE_SIZE as u64);
+        let mut tl = CheckpointTimeline::new(&mut arena, regs0).expect("tl");
+
+        // Perform 1,000 repeated mutations at tick 0 (exceeding DEFAULT_MAX_SNAPSHOT_NODES = 512):
+        // compaction MUST keep node count == 2 and total_delta_bytes == PAGE_SIZE (zero leak!).
+        for i in 0u64..1_000 {
+            arena
+                .cow_ram_mut()
+                .write_bytes(PAGE_SIZE, &i.to_le_bytes())
+                .expect("write p1");
+            let mut r = regs0;
+            r.x[0] = i;
+            let _ = tl.capture_branch(&mut arena, 0, r).expect("branch 0");
+            assert_eq!(tl.len(), 1);
+            assert_eq!(tl.snapshot_tree().len(), 2);
+            assert_eq!(tl.snapshot_tree().total_delta_bytes(), PAGE_SIZE);
+        }
+
+        // Mutate a second page at tick 0: BOTH Page 1 (999) and Page 2 (0xCAFE) must survive!
+        arena
+            .cow_ram_mut()
+            .write_bytes(2 * PAGE_SIZE, &0xCAFEu64.to_le_bytes())
+            .expect("write p2");
+        let _ = tl.capture_branch(&mut arena, 0, regs0).expect("branch p2");
+        assert_eq!(tl.snapshot_tree().len(), 2);
+        assert_eq!(tl.snapshot_tree().total_delta_bytes(), 2 * PAGE_SIZE);
+
+        // Clobber Page 1 & Page 2 live, then rewind to index 0 -> both mutations restored intact.
+        arena
+            .cow_ram_mut()
+            .write_bytes(PAGE_SIZE, &0u64.to_le_bytes())
+            .expect("clobber p1");
+        arena
+            .cow_ram_mut()
+            .write_bytes(2 * PAGE_SIZE, &0u64.to_le_bytes())
+            .expect("clobber p2");
+        let _ = tl.rewind_to_index(&mut arena, 0).expect("rewind 0");
+        assert_eq!(
+            arena.cow_ram().read_bytes(PAGE_SIZE, 8).expect("r1"),
+            999u64.to_le_bytes().as_slice()
+        );
+        assert_eq!(
+            arena.cow_ram().read_bytes(2 * PAGE_SIZE, 8).expect("r2"),
+            0xCAFEu64.to_le_bytes().as_slice()
+        );
+
+        // Enforce hard delta-byte limit cleanly without corrupting existing timeline records.
+        tl.set_snapshot_limits(8, 2 * PAGE_SIZE);
+        arena
+            .cow_ram_mut()
+            .write_bytes(3 * PAGE_SIZE, &0xBEEFu64.to_le_bytes())
+            .expect("write p3");
+        assert_eq!(
+            tl.capture_branch(&mut arena, 10, regs0).unwrap_err(),
+            CheckpointError::Snapshot(SnapshotError::SnapshotLimitExceeded)
+        );
+        assert_eq!(tl.len(), 1);
+        assert_eq!(tl.snapshot_tree().len(), 2);
     }
 }

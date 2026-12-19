@@ -24,6 +24,12 @@ use crate::{MAX_FORK_WAYS, PAGE_SHIFT, PAGE_SIZE};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SnapshotId(pub u32);
 
+/// Default hard cap on snapshot nodes retained by one [`SnapshotTree`] (including root).
+pub const DEFAULT_MAX_SNAPSHOT_NODES: usize = 512;
+
+/// Default hard cap on cumulative delta page bytes retained by one [`SnapshotTree`] (`64 MiB`).
+pub const DEFAULT_MAX_TOTAL_DELTA_BYTES: usize = 64 * 1024 * 1024;
+
 /// Errors returned by snapshot capture, incremental rewind, and 4-way fork operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotError {
@@ -58,7 +64,9 @@ impl fmt::Display for SnapshotError {
                 f,
                 "warm shell pool has {available} shells, but fork requires {required}"
             ),
-            Self::SnapshotLimitExceeded => write!(f, "snapshot tree reached u32::MAX node limit"),
+            Self::SnapshotLimitExceeded => {
+                write!(f, "snapshot tree reached node or delta-byte limit")
+            }
         }
     }
 }
@@ -133,6 +141,9 @@ pub struct SnapshotTree {
     base_populated: DirtyBitmap,
     base_pages: AlignedMmap,
     nodes: Vec<SnapshotNode>,
+    total_delta_bytes: usize,
+    max_nodes: usize,
+    max_total_delta_bytes: usize,
 }
 
 impl fmt::Debug for SnapshotTree {
@@ -142,6 +153,9 @@ impl fmt::Debug for SnapshotTree {
             .field("page_count", &self.page_count)
             .field("base_populated_pages", &self.base_populated.count_dirty())
             .field("node_count", &self.nodes.len())
+            .field("total_delta_bytes", &self.total_delta_bytes)
+            .field("max_nodes", &self.max_nodes)
+            .field("max_total_delta_bytes", &self.max_total_delta_bytes)
             .finish()
     }
 }
@@ -185,6 +199,9 @@ impl SnapshotTree {
             base_populated,
             base_pages,
             nodes: vec![SnapshotNode::root()],
+            total_delta_bytes: 0,
+            max_nodes: DEFAULT_MAX_SNAPSHOT_NODES,
+            max_total_delta_bytes: DEFAULT_MAX_TOTAL_DELTA_BYTES,
         })
     }
 
@@ -228,6 +245,33 @@ impl SnapshotTree {
     #[must_use]
     pub const fn base_populated(&self) -> &DirtyBitmap {
         &self.base_populated
+    }
+
+    /// Cumulative delta page bytes currently retained across all snapshot nodes.
+    #[inline]
+    #[must_use]
+    pub const fn total_delta_bytes(&self) -> usize {
+        self.total_delta_bytes
+    }
+
+    /// Hard maximum number of snapshot nodes (including root) allowed in this tree.
+    #[inline]
+    #[must_use]
+    pub const fn max_nodes(&self) -> usize {
+        self.max_nodes
+    }
+
+    /// Hard maximum cumulative delta page bytes allowed across all nodes in this tree.
+    #[inline]
+    #[must_use]
+    pub const fn max_total_delta_bytes(&self) -> usize {
+        self.max_total_delta_bytes
+    }
+
+    /// Configures node-count and cumulative delta-byte caps (`max_nodes` clamped to `>= 1`).
+    pub fn set_limits(&mut self, max_nodes: usize, max_total_delta_bytes: usize) {
+        self.max_nodes = max_nodes.max(1);
+        self.max_total_delta_bytes = max_total_delta_bytes;
     }
 
     fn node(&self, id: SnapshotId) -> Result<&SnapshotNode, SnapshotError> {
@@ -314,22 +358,49 @@ impl SnapshotTree {
         parent: SnapshotId,
         arena: &mut GuestMemoryArena,
     ) -> Result<SnapshotId, SnapshotError> {
+        let delta_bitmap = *arena.cow_ram().dirty_bitmap();
+        self.capture_delta_with_bitmap(parent, arena, &delta_bitmap)
+    }
+
+    /// Captures an incremental child snapshot under `parent` using an explicit `delta` bitmap
+    /// of pages modified relative to `parent`, enforcing hard node-count and cumulative
+    /// delta-byte caps BEFORE allocating `page_bytes`, then clears `arena`'s dirty bitmap.
+    pub fn capture_delta_with_bitmap(
+        &mut self,
+        parent: SnapshotId,
+        arena: &mut GuestMemoryArena,
+        delta: &DirtyBitmap,
+    ) -> Result<SnapshotId, SnapshotError> {
         self.check_arena_size(arena)?;
         let parent_node = self.node(parent)?;
         let parent_depth = parent_node.depth;
         let mut cumulative_dirty = parent_node.cumulative_dirty;
 
+        if self.nodes.len() >= self.max_nodes {
+            return Err(SnapshotError::SnapshotLimitExceeded);
+        }
         let new_raw_id =
             u32::try_from(self.nodes.len()).map_err(|_| SnapshotError::SnapshotLimitExceeded)?;
         let new_id = SnapshotId(new_raw_id);
 
-        let mut delta_bitmap = *arena.cow_ram().dirty_bitmap();
+        let mut delta_bitmap = *delta;
         delta_bitmap.mask_to_pages(self.page_count);
         cumulative_dirty.union_with(&delta_bitmap);
 
         let dirty_count = delta_bitmap.count_dirty();
+        let delta_bytes = dirty_count
+            .checked_shl(PAGE_SHIFT as u32)
+            .ok_or(SnapshotError::SnapshotLimitExceeded)?;
+        let next_total_delta_bytes = self
+            .total_delta_bytes
+            .checked_add(delta_bytes)
+            .ok_or(SnapshotError::SnapshotLimitExceeded)?;
+        if next_total_delta_bytes > self.max_total_delta_bytes {
+            return Err(SnapshotError::SnapshotLimitExceeded);
+        }
+
         let mut page_indices = Vec::with_capacity(dirty_count);
-        let mut page_bytes = Vec::with_capacity(dirty_count << PAGE_SHIFT);
+        let mut page_bytes = Vec::with_capacity(delta_bytes);
 
         for page_idx in delta_bitmap.iter_dirty() {
             page_indices.push(page_idx as u16);
@@ -347,9 +418,92 @@ impl SnapshotTree {
             page_bytes,
         });
         self.nodes[parent.0 as usize].children.push(new_id);
+        self.total_delta_bytes = next_total_delta_bytes;
         arena.cow_ram_mut().clear_dirty_bitmap();
 
         Ok(new_id)
+    }
+
+    fn ancestor_mask(&self, live_ids: &[SnapshotId]) -> Result<Vec<bool>, SnapshotError> {
+        let mut keep = vec![false; self.nodes.len()];
+        if !keep.is_empty() {
+            keep[0] = true;
+        }
+        for &id in live_ids {
+            let _ = self.node(id)?;
+            let mut cursor = Some(id);
+            while let Some(cur) = cursor {
+                let idx = cur.0 as usize;
+                if keep[idx] {
+                    break;
+                }
+                keep[idx] = true;
+                cursor = self.nodes[idx].parent;
+            }
+        }
+        Ok(keep)
+    }
+
+    /// Computes `(retained_node_count, retained_delta_bytes)` for the ancestor closure of
+    /// `live_ids` (always including root `SnapshotId(0)`).
+    pub fn retained_footprint(
+        &self,
+        live_ids: &[SnapshotId],
+    ) -> Result<(usize, usize), SnapshotError> {
+        let keep = self.ancestor_mask(live_ids)?;
+        let mut node_count = 0usize;
+        let mut delta_bytes = 0usize;
+        for (idx, &kept) in keep.iter().enumerate() {
+            if kept {
+                node_count += 1;
+                delta_bytes = delta_bytes.saturating_add(self.nodes[idx].page_bytes.len());
+            }
+        }
+        Ok((node_count, delta_bytes))
+    }
+
+    /// Prunes all snapshot nodes not reachable as ancestors of `live_ids` (always keeping
+    /// root `SnapshotId(0)` at index `0`), reclaiming orphaned `page_bytes` and node slots.
+    ///
+    /// Returns a remapping table `old_id.0 as usize -> Option<SnapshotId>` so callers can
+    /// update retained [`SnapshotId`] handles.
+    pub fn compact_reachable(
+        &mut self,
+        live_ids: &[SnapshotId],
+    ) -> Result<Vec<Option<SnapshotId>>, SnapshotError> {
+        let keep = self.ancestor_mask(live_ids)?;
+        let mut remap: Vec<Option<SnapshotId>> = vec![None; self.nodes.len()];
+        let mut next_idx = 0u32;
+        for (old_idx, &kept) in keep.iter().enumerate() {
+            if kept {
+                remap[old_idx] = Some(SnapshotId(next_idx));
+                next_idx += 1;
+            }
+        }
+
+        if next_idx as usize == self.nodes.len() {
+            return Ok(remap);
+        }
+
+        let mut new_nodes = Vec::with_capacity(next_idx as usize);
+        let mut new_total_delta_bytes = 0usize;
+        for (old_idx, mut node) in self.nodes.drain(..).enumerate() {
+            if let Some(new_id) = remap[old_idx] {
+                node.id = new_id;
+                node.parent = node.parent.and_then(|p| remap[p.0 as usize]);
+                node.children = node
+                    .children
+                    .into_iter()
+                    .filter_map(|c| remap[c.0 as usize])
+                    .collect();
+                new_total_delta_bytes =
+                    new_total_delta_bytes.saturating_add(node.page_bytes.len());
+                new_nodes.push(node);
+            }
+        }
+        self.nodes = new_nodes;
+        self.total_delta_bytes = new_total_delta_bytes;
+        Ok(remap)
     }
 
     /// Rewinds `arena` in-place from `(current, arena.dirty_bitmap())` to `target`,
@@ -1178,5 +1332,64 @@ mod tests {
         let empty_batch = tree.fork_n(b1, &mut arena, &mut small_pool, 0).expect("0-way");
         assert!(empty_batch.worlds.is_empty());
         assert_eq!(small_pool.len(), 1);
+    }
+
+    #[test]
+    fn enforces_node_and_delta_byte_caps_and_reclaims_orphans_on_compact() {
+        const PAGES: usize = 16;
+        let mut arena = GuestMemoryArena::new(PAGES * PAGE_SIZE).expect("arena");
+        let mut tree = SnapshotTree::from_arena(&mut arena).expect("tree");
+        assert_eq!(tree.max_nodes(), DEFAULT_MAX_SNAPSHOT_NODES);
+        assert_eq!(tree.max_total_delta_bytes(), DEFAULT_MAX_TOTAL_DELTA_BYTES);
+        assert_eq!(tree.total_delta_bytes(), 0);
+
+        // 1. Node cap: allow 3 nodes total (root + 2 deltas); 3rd delta fails without clearing dirty bitmap.
+        tree.set_limits(3, DEFAULT_MAX_TOTAL_DELTA_BYTES);
+        let mut buf = [0u8; PAGE_SIZE];
+        fill_deterministic_page(&mut buf, 11);
+        arena.cow_ram_mut().write_page(1, &buf).expect("p1");
+        let s1 = tree.capture_delta(tree.root(), &mut arena).expect("s1");
+
+        fill_deterministic_page(&mut buf, 22);
+        arena.cow_ram_mut().write_page(2, &buf).expect("p2");
+        let s2 = tree.capture_delta(s1, &mut arena).expect("s2");
+        assert_eq!(tree.len(), 3);
+        assert_eq!(tree.total_delta_bytes(), 2 * PAGE_SIZE);
+
+        fill_deterministic_page(&mut buf, 33);
+        arena.cow_ram_mut().write_page(3, &buf).expect("p3");
+        assert_eq!(
+            tree.capture_delta(s2, &mut arena).unwrap_err(),
+            SnapshotError::SnapshotLimitExceeded
+        );
+        assert_eq!(tree.len(), 3);
+        assert!(arena.cow_ram().dirty_bitmap().is_set(3));
+
+        // 2. Compaction retaining only `s1` frees `s2` (reclaiming both node slot and 16 KiB bytes).
+        let remap = tree.compact_reachable(&[s1]).expect("compact");
+        let s1_new = remap[s1.0 as usize].expect("s1 kept");
+        assert!(remap[s2.0 as usize].is_none());
+        assert_eq!(tree.len(), 2);
+        assert_eq!(tree.total_delta_bytes(), PAGE_SIZE);
+
+        // Now capturing under `s1_new` succeeds cleanly within the 3-node cap!
+        let _ = tree.rewind_in_place(&mut arena, s1_new, s1_new).expect("rewind");
+        fill_deterministic_page(&mut buf, 44);
+        arena.cow_ram_mut().write_page(4, &buf).expect("p4");
+        let s3 = tree.capture_delta(s1_new, &mut arena).expect("s3 after compact");
+        assert_eq!(tree.len(), 3);
+        assert_eq!(tree.total_delta_bytes(), 2 * PAGE_SIZE);
+
+        // 3. Cumulative delta-byte cap: cap at 2 * PAGE_SIZE; dirtying 1 more page must fail before allocation.
+        tree.set_limits(64, 2 * PAGE_SIZE);
+        fill_deterministic_page(&mut buf, 55);
+        arena.cow_ram_mut().write_page(5, &buf).expect("p5");
+        assert_eq!(
+            tree.capture_delta(s3, &mut arena).unwrap_err(),
+            SnapshotError::SnapshotLimitExceeded
+        );
+        assert_eq!(tree.len(), 3);
+        assert_eq!(tree.total_delta_bytes(), 2 * PAGE_SIZE);
+        assert!(arena.cow_ram().dirty_bitmap().is_set(5));
     }
 }

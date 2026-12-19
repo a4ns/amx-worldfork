@@ -623,6 +623,12 @@ impl SnapshotMerkleMac {
         if cow.page_count() != metadata.ram_pages as usize {
             return Err(SepMacError::MetadataMismatch("ram_pages mismatch"));
         }
+        let live_ro_hash = compute_readonly_weights_hash(arena);
+        if !ct_eq_32(&live_ro_hash, &metadata.readonly_weights_hash) {
+            return Err(SepMacError::MetadataMismatch(
+                "readonly weight slab digest mismatch",
+            ));
+        }
 
         let mut masked = *dirty_bitmap;
         masked.mask_to_pages(cow.page_count());
@@ -751,13 +757,6 @@ impl SnapshotMerkleMac {
         dirty_bitmap: &DirtyBitmap,
         expected: &SnapshotMac,
     ) -> Result<(), SepMacError> {
-        let live_ro_hash = compute_readonly_weights_hash(arena);
-        if !ct_eq_32(&live_ro_hash, &expected.metadata.readonly_weights_hash) {
-            return Err(SepMacError::MetadataMismatch(
-                "readonly weight slab digest mismatch",
-            ));
-        }
-
         let recomputed = Self::seal_arena_with_bitmap(key, arena, dirty_bitmap, expected.metadata)?;
         verify_equal_mac(&recomputed, expected)
     }
@@ -787,6 +786,11 @@ impl SnapshotMerkleMac {
         if expected.dirty_pages.len() != expected.dirty_page_count {
             return Err(SepMacError::InvalidProof(
                 "snapshot dirty_pages length disagrees with dirty_page_count",
+            ));
+        }
+        if expected.dirty_page_count.checked_mul(PAGE_SIZE) != Some(expected.total_dirty_bytes) {
+            return Err(SepMacError::InvalidProof(
+                "snapshot total_dirty_bytes disagrees with dirty_page_count",
             ));
         }
         let expected_idx = expected
@@ -869,6 +873,7 @@ impl SnapshotMerkleMac {
 
 fn verify_equal_mac(recomputed: &SnapshotMac, expected: &SnapshotMac) -> Result<(), SepMacError> {
     if recomputed.dirty_page_count != expected.dirty_page_count
+        || recomputed.total_dirty_bytes != expected.total_dirty_bytes
         || recomputed.dirty_pages != expected.dirty_pages
     {
         return Err(SepMacError::BitmapMismatch);
@@ -1210,5 +1215,80 @@ mod tests {
 
         // Redacted debug check on MacKey.
         assert_eq!(format!("{key:?}"), "MacKey(<redacted>)");
+    }
+
+    #[test]
+    fn build_proof_tree_rejects_mismatched_readonly_weights_hash() {
+        let key = test_key();
+        let weights = Arc::new(
+            ReadOnlyWeightSlab::from_bytes(&[0xCCu8; 2 * PAGE_SIZE]).expect("weights"),
+        );
+        let mut arena = GuestMemoryArena::new(16 * PAGE_SIZE).expect("arena");
+        arena.attach_default_weights(weights).expect("attach");
+
+        let mut page = [0u8; PAGE_SIZE];
+        fill_page(&mut page, 77);
+        arena.cow_ram_mut().write_page(1, &page).expect("write");
+        let bm = *arena.cow_ram().dirty_bitmap();
+
+        let mut meta = SnapshotMetadata::from_arena(
+            &arena,
+            &bm,
+            SnapshotId(1),
+            None,
+            1,
+            [0x12u8; 16],
+        );
+        // Valid metadata seals cleanly.
+        SnapshotMerkleMac::build_proof_tree(&key, &arena, &bm, meta).expect("valid ro hash");
+
+        // Flip 1 bit in readonly_weights_hash -> both build_proof_tree and seal_arena_with_bitmap must reject.
+        meta.readonly_weights_hash[0] ^= 0x01;
+        assert_eq!(
+            SnapshotMerkleMac::build_proof_tree(&key, &arena, &bm, meta).unwrap_err(),
+            SepMacError::MetadataMismatch("readonly weight slab digest mismatch")
+        );
+        assert_eq!(
+            SnapshotMerkleMac::seal_arena_with_bitmap(&key, &arena, &bm, meta).unwrap_err(),
+            SepMacError::MetadataMismatch("readonly weight slab digest mismatch")
+        );
+    }
+
+    #[test]
+    fn verify_equal_mac_and_page_proof_reject_forged_total_dirty_bytes() {
+        let key = test_key();
+        let mut arena = GuestMemoryArena::new(16 * PAGE_SIZE).expect("arena");
+        let mut page = [0u8; PAGE_SIZE];
+        fill_page(&mut page, 99);
+        arena.cow_ram_mut().write_page(2, &page).expect("write");
+        let bm = *arena.cow_ram().dirty_bitmap();
+
+        let meta = SnapshotMetadata::from_arena(
+            &arena,
+            &bm,
+            SnapshotId(1),
+            None,
+            1,
+            [0x34u8; 16],
+        );
+        let tree = SnapshotMerkleMac::build_proof_tree(&key, &arena, &bm, meta).expect("tree");
+        let proof = tree.prove_page(2).expect("proof");
+        let mut forged = tree.snapshot_mac().clone();
+        forged.total_dirty_bytes = forged.total_dirty_bytes.wrapping_add(1);
+
+        assert_eq!(
+            SnapshotMerkleMac::verify_arena(&key, &arena, &bm, &forged),
+            Err(SepMacError::BitmapMismatch)
+        );
+        let p2 = arena.cow_ram().read_page(2).expect("read p2");
+        let refs = [DirtyPageRef { page_idx: 2, data: p2 }];
+        assert_eq!(
+            SnapshotMerkleMac::verify_dirty_pages(&key, &refs, &forged),
+            Err(SepMacError::BitmapMismatch)
+        );
+        assert!(matches!(
+            SnapshotMerkleMac::verify_page_proof(&key, &forged, &proof, p2),
+            Err(SepMacError::InvalidProof(_))
+        ));
     }
 }

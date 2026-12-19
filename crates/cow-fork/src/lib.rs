@@ -89,6 +89,6 @@ pub use arena::{
 };
 pub use bitmap::{DirtyBitmap, DirtyPageIter, DirtyRun, DirtyRunIter};
 pub use snapshot::{
-    Fork4Result, ForkBatch, RewindStats, SnapshotError, SnapshotId, SnapshotMeta, SnapshotTree,
-    WarmShellPool, WorldShell,
+    DEFAULT_MAX_SNAPSHOT_NODES, DEFAULT_MAX_TOTAL_DELTA_BYTES, Fork4Result, ForkBatch, RewindStats,
+    SnapshotError, SnapshotId, SnapshotMeta, SnapshotTree, WarmShellPool, WorldShell,
 };

@@ -194,6 +194,28 @@ impl VcpuRunMap {
         // SAFETY: `self.ptr` is page-aligned and maps at least `size_of::<KvmRun>()` bytes.
         unsafe { ptr::read_volatile(self.ptr.as_ptr().cast::<KvmRun>()) }
     }
+
+    fn set_immediate_exit(&self, value: u8) {
+        // SAFETY: Offset `kvm_m2::kvm_run_offset::IMMEDIATE_EXIT` (`1`) lies within the mapped
+        // `kvm_run` header (`self.len >= size_of::<KvmRun>()`).
+        unsafe {
+            ptr::write_volatile(
+                self.ptr.as_ptr().add(kvm_m2::kvm_run_offset::IMMEDIATE_EXIT),
+                value,
+            );
+        }
+    }
+
+    fn set_mmio_data(&self, data: [u8; 8]) {
+        let offset =
+            kvm_m2::kvm_run_offset::EXIT_UNION + core::mem::offset_of!(kvm_m2::KvmRunMmio, data);
+        let word = u64::from_ne_bytes(data);
+        // SAFETY: `self.ptr` is page-aligned with `self.len >= size_of::<KvmRun>()`, and
+        // `kvm_run::mmio.data` resides at 8-byte aligned offset `32 + 8 = 40`.
+        unsafe {
+            ptr::write_volatile(self.ptr.as_ptr().add(offset).cast::<u64>(), word);
+        }
+    }
 }
 
 impl Drop for VcpuRunMap {
@@ -219,6 +241,7 @@ pub struct KvmEl1Target {
     caps: HwDebugCaps,
     last_amx_state_t: u64,
     cntvct_shadow: u64,
+    pending_mmio_complete: bool,
 }
 
 impl KvmEl1Target {
@@ -411,6 +434,7 @@ impl KvmEl1Target {
             caps,
             last_amx_state_t: initial_regs.amx_state_t,
             cntvct_shadow: initial_regs.cntvct_el0,
+            pending_mmio_complete: false,
         };
         this.write_regs(&initial_regs)?;
         Ok(this)
@@ -430,14 +454,46 @@ impl KvmEl1Target {
         self.aurora_amx_enabled
     }
 
+    /// Drains kernel `vcpu->mmio_needed` via a zero-guest-entry `KVM_RUN` with
+    /// `kvm_run.immediate_exit = 1` when the prior exit was `KVM_EXIT_MMIO`, preventing
+    /// `kvm_handle_mmio_return()` from advancing a restored `PC` by `+4` or clobbering `Xrt`.
+    fn drain_pending_mmio_completion(&mut self) -> Result<(), TtdError> {
+        if !self.pending_mmio_complete {
+            return Ok(());
+        }
+        let vcpu_fd = self.vcpu_fd.as_raw_fd();
+        self.run_map.set_immediate_exit(1);
+        fence(Ordering::SeqCst);
+        let drain_res = ioctl_arg(vcpu_fd, KVM_RUN, 0);
+        self.run_map.set_immediate_exit(0);
+        fence(Ordering::SeqCst);
+        match drain_res {
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) => {}
+            Err(err) => {
+                return Err(TtdError::Backend(format!(
+                    "KVM_RUN(drain_mmio_immediate_exit): {err}"
+                )));
+            }
+        }
+        self.pending_mmio_complete = false;
+        Ok(())
+    }
+
     /// Temporarily patch `BRK #0` (`0xD420_0000`) into CoW RAM via `page_mut_untracked` so
-    /// software breakpoints never pollute `DirtyBitmap` or `SnapshotTree`.
+    /// software breakpoints never pollute `DirtyBitmap` or `SnapshotTree`, with full ARM64
+    /// per-address D-cache clean + I-cache invalidation (`dc cvau` + `ic ivau`).
     fn patch_sw_breakpoints(&mut self, addrs: &[u64]) -> Result<Vec<(u64, [u8; 4])>, TtdError> {
         let mut saved = Vec::with_capacity(addrs.len());
         let base = self.arena.cow_ram().guest_phys_addr();
         let len = self.arena.cow_ram().len() as u64;
         for &addr in addrs {
-            if addr < base || addr.saturating_add(4) > base.saturating_add(len) {
+            if (addr & 0x3) != 0 || addr < base || addr.saturating_add(4) > base.saturating_add(len)
+            {
                 continue;
             }
             let rel = (addr - base) as usize;
@@ -447,31 +503,32 @@ impl KvmEl1Target {
             let mut orig = [0u8; 4];
             orig.copy_from_slice(&page[off..off + 4]);
             page[off..off + 4].copy_from_slice(&AARCH64_BRK0_BYTES);
+            let va = page[off..].as_ptr();
+            sync_patched_insn_cache(va);
             saved.push((addr, orig));
-        }
-        if !saved.is_empty() {
-            sync_instruction_visibility();
         }
         Ok(saved)
     }
 
-    /// Unconditionally restore original instruction bytes after `KVM_RUN`.
+    /// Unconditionally restore original instruction bytes after `KVM_RUN` with full ARM64
+    /// per-address I/D cache maintenance (`dc cvau` + `ic ivau`).
     fn restore_sw_breakpoints(&mut self, saved: &[(u64, [u8; 4])]) {
         if saved.is_empty() {
             return;
         }
         let base = self.arena.cow_ram().guest_phys_addr();
-        for &(addr, orig) in saved {
-            if addr >= base {
+        for &(addr, orig) in saved.iter().rev() {
+            if (addr & 0x3) == 0 && addr >= base {
                 let rel = (addr - base) as usize;
                 let page_idx = rel >> PAGE_SHIFT;
                 let off = rel & (PAGE_SIZE - 1);
                 if let Ok(page) = self.arena.cow_ram_mut().page_mut_untracked(page_idx) {
                     page[off..off + 4].copy_from_slice(&orig);
+                    let va = page[off..].as_ptr();
+                    sync_patched_insn_cache(va);
                 }
             }
         }
-        sync_instruction_visibility();
     }
 
     fn clear_kvm_dirty_bitmap(&self, bitmap: &DirtyBitmap) -> Result<(), TtdError> {
@@ -506,6 +563,30 @@ fn sync_instruction_visibility() {
     }
 }
 
+/// Perform per-address ARMv8-A I/D cache maintenance (`dc cvau` + `dsb ish` + `ic ivau` +
+/// `dsb ish` + `isb`) for a single 4-byte aligned patched/restored AArch64 instruction word.
+#[inline]
+fn sync_patched_insn_cache(va: *const u8) {
+    fence(Ordering::SeqCst);
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `va` points to a valid, mapped, 4-byte aligned instruction word inside guest CoW RAM
+    // (which never straddles a cache line). Linux ARM64 sets `SCTLR_EL1.UCI=1`, permitting EL0
+    // `dc cvau` and `ic ivau` cache maintenance instructions.
+    unsafe {
+        core::arch::asm!(
+            "dc cvau, {addr}",
+            "dsb ish",
+            "ic ivau, {addr}",
+            "dsb ish",
+            "isb",
+            addr = in(reg) va,
+            options(nostack, preserves_flags),
+        );
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = va;
+}
+
 impl TtdTarget for KvmEl1Target {
     fn hw_debug_caps(&self) -> HwDebugCaps {
         self.caps
@@ -520,6 +601,7 @@ impl TtdTarget for KvmEl1Target {
     }
 
     fn read_regs(&mut self) -> Result<Arm64Regs, TtdError> {
+        self.drain_pending_mmio_completion()?;
         let fd = self.vcpu_fd.as_raw_fd();
         let mut regs = Arm64Regs::default();
         for (i, slot) in regs.x.iter_mut().enumerate() {
@@ -538,6 +620,7 @@ impl TtdTarget for KvmEl1Target {
     }
 
     fn write_regs(&mut self, regs: &Arm64Regs) -> Result<(), TtdError> {
+        self.drain_pending_mmio_completion()?;
         let fd = self.vcpu_fd.as_raw_fd();
         for (i, &val) in regs.x.iter().enumerate() {
             set_one_reg_u64(fd, kvm_reg_arm64_core_x(i as u64), val, "Xn")?;
@@ -637,6 +720,7 @@ impl TtdTarget for KvmEl1Target {
                 }
 
                 let run = self.run_map.read_snapshot();
+                self.pending_mmio_complete = run.exit_reason == KVM_EXIT_MMIO;
                 match run.exit_reason {
                     KVM_EXIT_INTR => continue,
                     KVM_EXIT_DEBUG => match decode_kvm_debug_exit(run.debug().arch) {
@@ -684,12 +768,16 @@ impl TtdTarget for KvmEl1Target {
                         });
                     }
                     KVM_EXIT_MMIO => {
+                        let mmio = run.mmio();
+                        if mmio.is_write == 0 {
+                            self.run_map.set_mmio_data([0u8; 8]);
+                        }
                         retired += 1;
                         self.cntvct_shadow = self.cntvct_shadow.wrapping_add(1);
                         return Ok(TargetStepOutcome {
                             steps_retired: retired,
                             stop: TargetStop::CooperativeYield {
-                                func_id: run.mmio().phys_addr,
+                                func_id: mmio.phys_addr,
                             },
                         });
                     }
@@ -722,6 +810,12 @@ impl TtdTarget for KvmEl1Target {
         // `0 -> 1` KVM_GUESTDBG_SINGLESTEP transition (preventing stale Active-pending PSTATE.SS
         // traps after `write_regs` rewinds or `KVM_EXIT_HYPERCALL` exits on ARM64 Linux KVM).
         let _ = self.apply_kvm_debug(&KvmGuestDebug::default());
+        if self.pending_mmio_complete {
+            let drain_res = self.drain_pending_mmio_completion();
+            if result.is_ok() {
+                drain_res?;
+            }
+        }
         result
     }
 }
